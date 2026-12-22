@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DZServerList Launcher",
+  "version": "0.8.1",
+  "identifier": "com.dzserverlist.launcher",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "create": false,
+        "title": "DZServerList Launcher",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1100,
+        "minHeight": 680,
+        "backgroundColor": "#0e1012"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: https://dzserverlist.com https://steamuserimages-a.akamaihd.net https://images.steamusercontent.com https://cdn.discordapp.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "steam_api64.dll": "steam_api64.dll"
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBMEM0MDgwMjk5QzA3QkUKUldTK0I1d3BnRUFNR25SdjIxYnZoWHdNOUFpNnVhZjN1YldhdGRrQ2dicGNPRjl6Q3FuNCtJTGcK",
+      "endpoints": [
+        "https://dzserverlist.com/api/launcher/update/{{target}}/{{arch}}/{{current_version}}"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

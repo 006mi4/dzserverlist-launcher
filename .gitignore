@@ -1,0 +1,20 @@
+node_modules
+dist
+src-tauri/target
+src-tauri/gen
+src-tauri/steam_api64.dll
+*.log
+*.tsbuildinfo
+release/
+
+# Never publish: keys, passwords, server access
+release.local.json
+.env*
+*.key
+*.password
+*.pem
+*.pfx
+*.p12
+*.ppk
+*.biprivatekey
+*.sig

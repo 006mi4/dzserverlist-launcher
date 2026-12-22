@@ -1,0 +1,7 @@
+{
+  "_comment": "Store identity from Partner Center > Product identity. Not secret. Used by scripts/build-msix.mjs and scripts/release.mjs.",
+  "name": "DZServerList.DZServerListLauncher",
+  "publisher": "CN=91ED9189-DED5-4A45-A953-B5C892BF29A8",
+  "publisherName": "VidaOne",
+  "storeId": "9P0W910VJ7M9"
+}

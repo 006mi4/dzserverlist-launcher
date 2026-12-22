@@ -1,0 +1,1293 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  api,
+  bytes,
+  fmt,
+  onBatch,
+  onDone,
+  onGame,
+  onProbed,
+  onProgress,
+  shownName,
+  SITE,
+  type Data,
+  type Details,
+  type Friend,
+  type Game,
+  type Listed,
+  type Progress,
+  type Server,
+  type SlSync,
+  type UpdateInfo,
+  type Status,
+} from "./api";
+import { MAP_IMAGES, Ping, perspective } from "./parts";
+import { ServerRow, Verified, VirtualRows } from "./row";
+import { HistoryPage } from "./history";
+import { PlayerChart } from "./chart";
+import { PlaytimeCard, PlaytimeCtx, usePlaytime } from "./playtime";
+import { DEMO, DEMO_PERSONA, demoFriends } from "./demo";
+import { DayzDirDialog, ModsPage, SettingsPage } from "./pages";
+import { UpdateBar } from "./update";
+import { GameBar, isStarting, startText } from "./game";
+import { FriendsCtx, FriendsHere, FriendsPage, friendsByServer, slAsFriends, type FriendsInfo } from "./friends";
+import { errText, lang, locale, t, tNodes } from "./i18n";
+
+type Tab = "servers" | "favorites" | "friends" | "history" | "mods" | "settings";
+type Sort = "players" | "ping" | "votes" | "name";
+type Chip = "listed" | "played" | "1pp" | "3pp" | "modded" | "vanilla" | "free" | "nopw" | "empty";
+
+const collator = new Intl.Collator(locale(), { sensitivity: "base", numeric: true });
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>("servers");
+  const [status, setStatus] = useState<Status | null>(null);
+  const [data, setData] = useState<Data | null>(null);
+  const [listed, setListed] = useState<Map<string, Listed>>(new Map());
+
+  // Serverliste: Map im Ref, Version im State (10 000 Einträge, viele Pakete)
+  const servers = useRef(new Map<string, Server>());
+  const [rev, setRev] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [probing, setProbing] = useState(false);
+  // Während der Aktualisierung: welche Server schon frisch geantwortet haben
+  const fresh = useRef<Set<string> | null>(null);
+  // Viele Pakete kurz hintereinander: höchstens alle 120 ms neu rendern
+  const bumpTimer = useRef(0);
+  const bump = useCallback(() => {
+    if (bumpTimer.current) return;
+    bumpTimer.current = window.setTimeout(() => {
+      bumpTimer.current = 0;
+      setRev((r) => r + 1);
+    }, 120);
+  }, []);
+
+  const [selected, setSelected] = useState<string | null>(null);
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const [launching, setLaunching] = useState<Server | null>(null);
+  // Was DayZ macht, meldet der Rust-Teil; das Startfenster lässt sich ausblenden.
+  const [game, setGame] = useState<Game | null>(null);
+  const [hideStart, setHideStart] = useState(false);
+  const [toast, setToast] = useState<{ text: string; bad?: boolean } | null>(null);
+
+  const say = useCallback((text: string, bad = false) => {
+    setToast({ text, bad });
+    window.setTimeout(() => setToast(null), 3500);
+  }, []);
+
+  // Die Liste bleibt stehen und wird an Ort und Stelle aktualisiert.
+  const refresh = useCallback(() => {
+    setLoading(true);
+    api
+      .refresh()
+      .then((started) => {
+        if (started) {
+          fresh.current = new Set();
+          setProbing(true);
+        }
+      })
+      .catch((e) => {
+        setLoading(false);
+        say(errText(e), true);
+      });
+  }, [say]);
+
+  // Steam-Status abfragen, bis Steam bereit ist; dann die Liste laden.
+  useEffect(() => {
+    invoke("perf_mark", { msg: "ui mounted" });
+    let stop = false;
+    let started = false;
+    const tick = async () => {
+      try {
+        const st = await api.status();
+        if (stop) return;
+        if (DEMO) st.steam.persona = DEMO_PERSONA;
+        setStatus(st);
+        if (st.steam.ready && !started) {
+          started = true;
+          refresh();
+        }
+      } catch {
+        /* Steam-Thread startet noch */
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 5000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    const subs = [
+      onBatch((batch) => {
+        for (const s of batch) {
+          servers.current.set(s.key, s);
+          fresh.current?.add(s.key);
+        }
+        bump();
+      }),
+      onDone((n) => {
+        setLoading(false);
+        invoke("perf_mark", { msg: `steam done ${n}` });
+      }),
+      onProbed((r) => {
+        for (const k of r.dead) servers.current.delete(k);
+        fresh.current = null;
+        setProbing(false);
+        bump();
+        invoke("perf_mark", { msg: `probed ${r.answered}, ${r.dead.length} offline` });
+      }),
+      onProgress((p) => setProgress(p.stage === "idle" ? null : p)),
+    ];
+    // Erst zuhören, dann die bekannte Liste holen: so geht kein Paket verloren.
+    Promise.all(subs)
+      .then(() => api.cached())
+      .then((c) => {
+        for (const s of c.servers) if (!servers.current.has(s.key)) servers.current.set(s.key, s);
+        if (c.probing) fresh.current = new Set();
+        setProbing(c.probing);
+        setRev((r) => r + 1);
+        requestAnimationFrame(() => invoke("perf_mark", { msg: `cache painted (${c.servers.length})` }));
+      })
+      .catch(() => {});
+    api.data().then(setData).catch(() => {});
+    api
+      .listed()
+      .then((list) => {
+        const m = new Map<string, Listed>();
+        for (const l of list) if (l.ip && l.queryPort) m.set(`${l.ip}:${l.queryPort}`, l);
+        setListed(m);
+        // Banner vorladen, damit sie beim Scrollen und Suchen sofort da sind
+        for (const l of list) if (l.banner) new Image().src = l.banner;
+      })
+      .catch(() => {});
+    return () => {
+      subs.forEach((p) => p.then((un) => un()));
+    };
+  }, [bump]);
+
+  useEffect(() => {
+    const sub = onGame((g) => {
+      setGame(g);
+      if (g.ended === "noStart") say(t("DayZ ist nicht gestartet. Läuft Steam, und hast du die Windows-Abfrage bestätigt?"), true);
+      if (g.ended === "early") say(t("DayZ wurde beendet, bevor du auf dem Server warst."), true);
+    });
+    sub.then(() => api.gameState()).then((g) => setGame((cur) => cur ?? g)).catch(() => {});
+    return () => {
+      sub.then((un) => un());
+    };
+  }, [say]);
+
+  const playtime = usePlaytime();
+  // Symbol neben der Uhr in der Sprache der Oberfläche
+  useEffect(() => {
+    api.setTrayText(t("DZServerList Launcher öffnen"), t("Ganz beenden")).catch(() => {});
+  }, []);
+
+  const favorites = useMemo(() => new Set(data?.favorites ?? []), [data]);
+  const played = useMemo(
+    () => new Set([...(data?.history ?? []).map((h) => h.key), ...playtime.servers.map((x) => x.key)]),
+    [data, playtime],
+  );
+
+  const toggleFav = useCallback(async (key: string) => {
+    await api.toggleFavorite(key);
+    setData(await api.data());
+  }, []);
+
+  // Steam-Freunde: Steam hält die Daten lokal, die Abfrage kostet fast nichts.
+  const [friendList, setFriendList] = useState<Friend[] | null>(null);
+  const [avatars, setAvatars] = useState<Record<string, string>>({});
+  const steamReady = status?.steam.ready ?? false;
+  useEffect(() => {
+    if (!steamReady) return;
+    let off = false;
+    const have = new Set<string>();
+    const tick = async () => {
+      if (DEMO) {
+        const d = demoFriends(servers.current);
+        setFriendList(d.list);
+        setAvatars(d.avatars);
+        return;
+      }
+      const list = await api.friends().catch(() => null);
+      if (off || !list) return;
+      setFriendList(list);
+      const missing = list.map((f) => f.steamId).filter((id) => !have.has(id));
+      if (missing.length) {
+        const got = await api.friendAvatars(missing).catch(() => ({}) as Record<string, string>);
+        if (off) return;
+        const ids = Object.keys(got);
+        if (ids.length) {
+          ids.forEach((id) => have.add(id));
+          setAvatars((a) => ({ ...a, ...got }));
+        }
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 10000);
+    return () => {
+      off = true;
+      window.clearInterval(id);
+    };
+  }, [steamReady]);
+
+  // Selbst-Update: kurz nach dem Start und dann alle 6 Stunden prüfen
+  const [upd, setUpd] = useState<UpdateInfo | null>(null);
+  useEffect(() => {
+    const check = () => api.updateCheck().then((u) => u && setUpd(u)).catch(() => {});
+    const t = window.setTimeout(check, 4000);
+    const id = window.setInterval(check, 6 * 3600 * 1000);
+    return () => {
+      window.clearTimeout(t);
+      window.clearInterval(id);
+    };
+  }, []);
+
+  // Freunde über das dzserverlist.com-Konto: alle 30 s Status melden und holen
+  const [sl, setSl] = useState<SlSync | null>(null);
+  const syncSl = useCallback(() => {
+    if (DEMO) return;
+    api.accountSync().then(setSl).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!steamReady) return;
+    syncSl();
+    const id = window.setInterval(syncSl, 30000);
+    return () => window.clearInterval(id);
+  }, [steamReady, syncSl]);
+
+  const friends: FriendsInfo = useMemo(() => {
+    const extra = slAsFriends(sl?.friends ?? []);
+    const list = [...(friendList ?? []), ...extra.friends];
+    return { list, byServer: friendsByServer(list, servers.current), avatars: { ...avatars, ...extra.avatars } };
+    // rev: neue Server können Freunde erst zuordenbar machen
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [friendList, avatars, sl, rev]);
+
+  // Server von Freunden, die noch nicht in der Liste stehen, direkt abfragen
+  const ensureServerRef = useRef<((k: string) => void) | null>(null);
+  useEffect(() => {
+    for (const k of friends.byServer.keys()) if (!servers.current.has(k)) ensureServerRef.current?.(k);
+  }, [friends.byServer]);
+
+  /** Server, die (noch) nicht in der Liste stehen, einzeln anpingen. */
+  const ensureServer = useCallback(async (key: string) => {
+    if (servers.current.has(key)) return;
+    const s = await api.ping(key).catch(() => null);
+    if (s) {
+      servers.current.set(s.key, s);
+      setRev((r) => r + 1);
+    }
+  }, []);
+  ensureServerRef.current = ensureServer;
+
+  // Eingetragene Server direkt abfragen: Steam liefert längst nicht jeden
+  // Server in seiner Liste, darunter oft genau die mit den meisten Votes.
+  useEffect(() => {
+    if (!listed.size) return;
+    const t = window.setTimeout(() => {
+      for (const k of listed.keys()) if (!servers.current.has(k)) ensureServer(k);
+    }, 1500);
+    return () => window.clearTimeout(t);
+  }, [listed, ensureServer]);
+
+  const play = useCallback(
+    async (s: Server, password: string | null) => {
+      setLaunching(s);
+      setHideStart(false);
+      setProgress({ stage: "rules", done: 0, total: 0, bytes: 0, bytesTotal: 0, current: null });
+      try {
+        await api.play(s, password);
+        setData(await api.data());
+      } catch (e) {
+        say(errText(e), true);
+      } finally {
+        setProgress(null);
+      }
+    },
+    [say],
+  );
+
+  // Nur in der Entwicklerversion: Strg+Umschalt+L zeigt das Startfenster mit
+  // einem simulierten Download (zum Prüfen der Darstellung ohne echte Mods)
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l")) return;
+      const s = [...servers.current.values()].find((x) => listed.get(x.key)?.banner) ?? null;
+      setLaunching(s);
+      const total = 2_400_000_000;
+      let b = 0;
+      setProgress({ stage: "rules", done: 0, total: 0, bytes: 0, bytesTotal: 0, current: null });
+      const id = window.setInterval(() => {
+        b += 38_000_000;
+        if (b >= total) {
+          window.clearInterval(id);
+          setProgress({ stage: "launch", done: 7, total: 7, bytes: total, bytesTotal: total, current: null });
+          window.setTimeout(() => setProgress(null), 2500);
+          return;
+        }
+        const done = Math.floor((b / total) * 7);
+        setProgress({ stage: "download", done, total: 7, bytes: b, bytesTotal: total, current: ["CF", "Dabs Framework", "Expansion Core", "Expansion Map Assets", "BuilderItems", "Code Lock", "MuchCarKey"][done] });
+      }, 500);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [listed]);
+
+  const total = servers.current.size;
+  const players = useMemo(() => {
+    let n = 0;
+    for (const s of servers.current.values()) n += s.players;
+    return n;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rev]);
+
+  const sel = selected ? (servers.current.get(selected) ?? null) : null;
+  const inDayz = friends.list.filter((f) => f.inDayz).length + (sl?.incoming?.length ?? 0);
+
+  const openServer = (key: string) => {
+    ensureServer(key);
+    setSelected(key);
+    setTab("servers");
+  };
+  const steamOk = status?.steam.ready ?? false;
+  const withDetail = tab === "servers" || tab === "favorites" || tab === "history";
+
+  const starting = isStarting(game);
+  // Das große Fenster nur für Starts von hier; sonst reicht die Leiste oben.
+  const startHere = starting && !hideStart && launching !== null && game?.server?.key === launching.key;
+  const gameKey = game?.server?.key;
+  useEffect(() => {
+    if (gameKey) ensureServer(gameKey);
+  }, [gameKey, ensureServer]);
+
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="logo">
+          DZ<span>SERVER</span>LIST <small>LAUNCHER</small>
+        </div>
+        <nav className="nav">
+          <NavBtn tab="servers" cur={tab} set={setTab} label={t("Server")} n={total ? fmt(total) : null} />
+          <NavBtn tab="favorites" cur={tab} set={setTab} label={t("Favoriten")} n={favorites.size ? String(favorites.size) : null} />
+          <NavBtn
+            tab="friends"
+            cur={tab}
+            set={setTab}
+            label={t("Freunde")}
+            n={inDayz ? String(inDayz) : null}
+            hot={inDayz > 0}
+          />
+          <NavBtn tab="history" cur={tab} set={setTab} label={t("Verlauf")} n={null} />
+          <NavBtn tab="mods" cur={tab} set={setTab} label={t("Mods")} n={null} />
+          <NavBtn tab="settings" cur={tab} set={setTab} label={t("Einstellungen")} n={null} />
+        </nav>
+        <div className="steam" title={status?.steam.error ? errText(status.steam.error) : ""}>
+          <i className={`dot ${status ? (steamOk ? "" : "off") : "wait"}`} />
+          {status
+            ? steamOk
+              ? status.steam.persona
+              : t("Steam nicht verbunden")
+            : t("Verbinde mit Steam")}
+        </div>
+      </header>
+
+      <div className="upd-slot">
+        <UpdateBar info={upd} onDismiss={() => setUpd(null)} />
+        {game && !startHere && !progress ? (
+          <GameBar
+            g={game}
+            server={gameKey ? servers.current.get(gameKey) : undefined}
+            listed={gameKey ? listed.get(gameKey) : undefined}
+            onOpen={openServer}
+          />
+        ) : null}
+      </div>
+      <FriendsCtx.Provider value={friends}>
+      <PlaytimeCtx.Provider value={playtime}>
+      <div className={`body ${sel && withDetail ? "with-detail" : ""}`}>
+        {tab === "servers" || tab === "favorites" ? (
+          <Browser
+            key={tab}
+            scope={tab}
+            servers={servers.current}
+            rev={rev}
+            listed={listed}
+            favorites={favorites}
+            played={played}
+            loading={loading}
+            probing={probing}
+            fresh={fresh.current?.size ?? 0}
+            players={players}
+            steamOk={steamOk}
+            steamError={status?.steam.error ?? null}
+            selected={selected}
+            onSelect={setSelected}
+            onFav={toggleFav}
+            onRefresh={refresh}
+            onPlay={play}
+            game={game}
+            ensure={ensureServer}
+          />
+        ) : tab === "friends" ? (
+          <FriendsPage
+            steamOk={steamOk}
+            loaded={friendList !== null}
+            servers={servers.current}
+            sl={sl}
+            onSlChanged={syncSl}
+            say={say}
+            onOpen={openServer}
+            onJoin={(key) => {
+              if (!key) return;
+              const s = servers.current.get(key);
+              // Ohne Passwort direkt starten, sonst erst die Details mit Passwortfeld
+              if (s && !s.password) play(s, null);
+              else openServer(key);
+            }}
+          />
+        ) : tab === "history" ? (
+          <HistoryPage
+            data={data}
+            servers={servers.current}
+            rev={rev}
+            listed={listed}
+            favorites={favorites}
+            selected={selected}
+            onSelect={setSelected}
+            onFav={toggleFav}
+            onPlay={play}
+            game={game}
+            ensure={ensureServer}
+          />
+        ) : tab === "mods" ? (
+          <ModsPage steamOk={steamOk} />
+        ) : (
+          <SettingsPage data={data} status={status} onSaved={async () => setData(await api.data())} say={say} onUpdate={setUpd} />
+        )}
+
+        {sel && withDetail ? (
+          <Detail
+            key={sel.key}
+            s={sel}
+            listed={listed.get(sel.key)}
+            fav={favorites.has(sel.key)}
+            onFav={() => toggleFav(sel.key)}
+            onClose={() => setSelected(null)}
+            onPlay={play}
+            busy={progress !== null || starting}
+            playing={game?.phase === "playing" && gameKey === sel.key}
+            say={say}
+          />
+        ) : null}
+      </div>
+      </PlaytimeCtx.Provider>
+      </FriendsCtx.Provider>
+
+      {progress || startHere ? (
+        <LaunchOverlay
+          p={progress ?? { stage: "launch", done: 0, total: 0, bytes: 0, bytesTotal: 0, current: null }}
+          g={progress ? null : game}
+          s={launching}
+          listed={launching ? listed.get(launching.key) : undefined}
+          onHide={() => setHideStart(true)}
+        />
+      ) : null}
+      {status && !status.dayzDir ? (
+        <DayzDirDialog
+          onDone={async () => {
+            setStatus(await api.status());
+            setData(await api.data());
+            say(t("DayZ-Ordner eingetragen"));
+          }}
+        />
+      ) : null}
+      {toast ? <div className={`toast ${toast.bad ? "bad" : ""}`}>{toast.text}</div> : null}
+    </div>
+  );
+}
+
+function NavBtn(p: { tab: Tab; cur: Tab; set: (t: Tab) => void; label: string; n: string | null; hot?: boolean }) {
+  return (
+    <button aria-current={p.cur === p.tab ? "page" : undefined} onClick={() => p.set(p.tab)}>
+      {p.label}
+      {p.n ? <span className={`n ${p.hot ? "hot" : ""}`}>{p.n}</span> : null}
+    </button>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+
+type BrowserProps = {
+  scope: "servers" | "favorites";
+  servers: Map<string, Server>;
+  rev: number;
+  listed: Map<string, Listed>;
+  favorites: Set<string>;
+  played: Set<string>;
+  loading: boolean;
+  probing: boolean;
+  fresh: number;
+  players: number;
+  steamOk: boolean;
+  steamError: string | null;
+  selected: string | null;
+  onSelect: (k: string | null) => void;
+  onFav: (k: string) => void;
+  onRefresh: () => void;
+  onPlay: (s: Server, pw: string | null) => void;
+  game: Game | null;
+  ensure: (k: string) => void;
+};
+
+const PINGS = [30, 50, 80, 120, 150, 250];
+/** Filter-Chips; Texte erst beim Rendern übersetzt */
+const chipList = (): [Chip, string][] => [
+  ["listed", "DZServerList"],
+  ["played", t("Schon gespielt")],
+  ["1pp", "1PP"],
+  ["3pp", "3PP"],
+  ["modded", t("Mit Mods")],
+  ["vanilla", "Vanilla"],
+  ["free", t("Freie Plätze")],
+  ["nopw", t("Ohne Passwort")],
+  ["empty", t("Leere ausblenden")],
+];
+const DEFAULT_CHIPS: Chip[] = ["empty"];
+
+// Kleinbuchstaben einmal pro Serverobjekt: die Suche läuft bei jedem Tastendruck
+const lowerNames = new WeakMap<Server, string>();
+function searchText(s: Server, l?: Listed): string {
+  let t = lowerNames.get(s);
+  if (t === undefined) {
+    t = `${s.name} ${l?.longName ?? ""} ${s.key} ${s.ip}:${s.gamePort} ${s.map}`.toLowerCase();
+    lowerNames.set(s, t);
+  }
+  return t;
+}
+
+function Browser(p: BrowserProps) {
+  const [q, setQ] = useState("");
+  const [map, setMap] = useState<string | null>(null);
+  const [maxPing, setMaxPing] = useState<number | null>(null);
+  const [sort, setSort] = useState<Sort>("players");
+  const [chips, setChips] = useState<Set<Chip>>(new Set(DEFAULT_CHIPS));
+  const toggle = (c: Chip) =>
+    setChips((old) => {
+      const n = new Set(old);
+      if (n.has(c)) n.delete(c);
+      else {
+        n.add(c);
+        if (c === "1pp") n.delete("3pp");
+        if (c === "3pp") n.delete("1pp");
+        if (c === "modded") n.delete("vanilla");
+        if (c === "vanilla") n.delete("modded");
+      }
+      return n;
+    });
+  const filtered = q !== "" || map !== null || maxPing !== null || chips.size !== DEFAULT_CHIPS.length || !DEFAULT_CHIPS.every((c) => chips.has(c));
+  const reset = () => {
+    setQ("");
+    setMap(null);
+    setMaxPing(null);
+    setChips(new Set(DEFAULT_CHIPS));
+  };
+
+  // Favoriten, die Steam (noch) nicht geliefert hat, direkt anfragen.
+  useEffect(() => {
+    for (const k of p.favorites) p.ensure(k);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.favorites]);
+
+  const all = useMemo(() => [...p.servers.values()], [p.servers, p.rev]);
+
+  // Eine eingegebene Adresse (IP:Query-Port) direkt abfragen
+  useEffect(() => {
+    const k = q.trim();
+    if (/^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(k)) p.ensure(k);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q]);
+
+  // Alle Karten, die der Launcher gerade kennt, nach Anzahl Server
+  const maps = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const s of all) if (s.map) m.set(s.map, (m.get(s.map) ?? 0) + 1);
+    return [...m.entries()].sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
+  }, [all]);
+
+  // Erst sortieren, dann filtern: beim Tippen läuft nur noch der Filter (Echtzeit)
+  const sorted = useMemo(() => {
+    const votes = (s: Server) => p.listed.get(s.key)?.votes30 ?? -1;
+    const out = [...all];
+    out.sort((a, b) => {
+      switch (sort) {
+        case "ping":
+          return (a.ping || 9999) - (b.ping || 9999);
+        case "name":
+          return collator.compare(a.name, b.name);
+        case "votes":
+          return votes(b) - votes(a) || b.players - a.players;
+        default:
+          return b.players - a.players || (a.ping || 9999) - (b.ping || 9999);
+      }
+    });
+    return out;
+  }, [all, sort, p.listed]);
+
+  const rows = useMemo(() => {
+    const t0 = performance.now();
+    const needle = q.trim().toLowerCase();
+    const out = sorted.filter((s) => {
+      const l = p.listed.get(s.key);
+      if (p.scope === "favorites" && !p.favorites.has(s.key)) return false;
+      if (map && s.map !== map) return false;
+      if (maxPing !== null && (!s.ping || s.ping > maxPing)) return false;
+      if (chips.has("listed") && !l) return false;
+      if (chips.has("played") && !p.played.has(s.key)) return false;
+      if (chips.has("1pp") && !s.kw.firstPerson) return false;
+      if (chips.has("3pp") && s.kw.firstPerson) return false;
+      // DayZ setzt das Steam-Tag "external", sobald der Server Mods lädt
+      if (chips.has("modded") && !s.kw.external) return false;
+      if (chips.has("vanilla") && s.kw.external) return false;
+      if (chips.has("free") && s.players >= s.maxPlayers) return false;
+      if (chips.has("nopw") && s.password) return false;
+      if (chips.has("empty") && p.scope === "servers" && s.players === 0 && !l && !p.favorites.has(s.key)) return false;
+      if (needle && !searchText(s, l).includes(needle)) return false;
+      return true;
+    });
+    const ms = performance.now() - t0;
+    if (ms > 16) invoke("perf_mark", { msg: `slow filter ${ms.toFixed(1)} ms (${all.length} → ${out.length})` });
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sorted, q, map, maxPing, chips, p.listed, p.favorites, p.played, p.scope]);
+
+  // Eigene Favoriten stehen in der Serverliste ganz oben, in der gewählten Sortierung
+  const favRows = useMemo(
+    () => (p.scope === "servers" ? rows.filter((s) => p.favorites.has(s.key)) : []),
+    [rows, p.favorites, p.scope],
+  );
+
+  // Bis zu 5 gesponserte Server, die zu den aktuellen Filtern passen, in der
+  // von dzserverlist.com frisch gelosten Reihenfolge (gewichtet nach Betrag)
+  const sponsored = useMemo(() => {
+    if (p.scope !== "servers") return [];
+    return rows
+      .filter((s) => p.listed.get(s.key)?.sponsored && !p.favorites.has(s.key))
+      .sort((a, b) => (p.listed.get(a.key)?.sponsorRank ?? 999) - (p.listed.get(b.key)?.sponsorRank ?? 999))
+      .slice(0, 5);
+  }, [rows, p.listed, p.favorites, p.scope]);
+
+  // Favoriten, dann gesponserte Plätze, dann der Rest: alles in einer scrollenden Liste
+  const listRows = useMemo(
+    () => [
+      ...favRows.map((s) => ({ key: s.key, s, ad: false })),
+      ...sponsored.map((s) => ({ key: `ad:${s.key}`, s, ad: true })),
+      ...(favRows.length ? rows.filter((s) => !p.favorites.has(s.key)) : rows).map((s) => ({ key: s.key, s, ad: false })),
+    ],
+    [favRows, sponsored, rows, p.favorites],
+  );
+
+  // Top 3 nach Votes der letzten 30 Tage, nur Server, die gerade erreichbar sind
+  const top = useMemo(() => {
+    return [...p.listed.values()]
+      .filter((l) => l.votes30 > 0 && l.ip && l.queryPort && p.servers.has(`${l.ip}:${l.queryPort}`))
+      .sort((a, b) => b.votes30 - a.votes30)
+      .slice(0, 3);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.listed, p.rev]);
+
+  const isFav = p.scope === "favorites";
+  const showTop = !isFav && top.length > 0 && !q && !map;
+
+  return (
+    <section className="page">
+      <div className="headrow">
+        <div>
+          <h1 className="h1">{isFav ? t("Favoriten") : t("DayZ Server")}</h1>
+          <p className="live">
+            {p.steamOk || p.servers.size > 0 ? (
+              <>
+                <i className={`dot ${p.steamOk ? "" : "off"}`} />
+                {tNodes("{players} Spieler auf {servers} Servern", {
+                  players: <strong className="g">{fmt(p.players)}</strong>,
+                  servers: <strong>{fmt(p.servers.size)}</strong>,
+                })}
+                {p.probing ? (
+                  <span className="loading">
+                    {t("Aktualisiere: {done} von {total} …", { done: fmt(Math.min(p.fresh, p.servers.size)), total: fmt(p.servers.size) })}
+                  </span>
+                ) : p.loading ? (
+                  <span className="loading">{t("Steam sucht neue Server …")}</span>
+                ) : !p.steamOk ? (
+                  <span className="loading">{t("Steam nicht verbunden")}</span>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <i className="dot off" /> {t("Starte Steam und melde dich an. DayZ muss in deiner Bibliothek sein.")}
+                {p.steamError ? <span className="loading">({errText(p.steamError)})</span> : null}
+              </>
+            )}
+          </p>
+        </div>
+        <div className="search">
+          <div className="search-in">
+            <input
+              className="input"
+              placeholder={t("Server, IP oder Port suchen")}
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+            {q ? (
+              <button className="search-x" title={t("Suche leeren")} onClick={() => setQ("")}>
+                ✕
+              </button>
+            ) : null}
+          </div>
+          <button className="btn btn-ghost" onClick={p.onRefresh} disabled={!p.steamOk || p.probing}>
+            {p.probing ? t("Aktualisiert …") : t("Neu laden")}
+          </button>
+        </div>
+      </div>
+
+      <div className="filters">
+        <label className="sel">
+          <span>{t("Karte")}</span>
+          <select value={map ?? ""} onChange={(e) => setMap(e.target.value || null)}>
+            <option value="">{t("Alle Karten ({n})", { n: fmt(all.length) })}</option>
+            {maps.map(([m, n]) => (
+              <option key={m} value={m}>
+                {m} ({fmt(n)})
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="sel">
+          <span>{t("Max. Ping")}</span>
+          <select value={maxPing ?? ""} onChange={(e) => setMaxPing(e.target.value ? Number(e.target.value) : null)}>
+            <option value="">{t("Egal")}</option>
+            {PINGS.map((n) => (
+              <option key={n} value={n}>
+                {t("bis {n} ms", { n })}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="sel">
+          <span>{t("Sortieren")}</span>
+          <select value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+            <option value="players">{t("Meiste Spieler")}</option>
+            <option value="ping">{t("Bester Ping")}</option>
+            <option value="votes">{t("Top Votes")}</option>
+            <option value="name">{t("Name")}</option>
+          </select>
+        </label>
+        <span className="sep" />
+        {chipList().filter(([k]) => !(isFav && k === "empty")).map(([k, l]) => (
+          <button key={k} className="chip" aria-pressed={chips.has(k)} onClick={() => toggle(k)}>
+            {l}
+          </button>
+        ))}
+        {filtered ? (
+          <button className="chip chip-reset" onClick={reset}>
+            {t("Zurücksetzen")}
+          </button>
+        ) : null}
+        {sponsored.length > 0 ? (
+          <details className="ad-why">
+            <summary>{t("Gesponsert: warum sehe ich das?")}</summary>
+            <div className="ad-why-pop">
+              {t(
+                "Diese Plätze gehen an Server, die DZServerList mit einem monatlichen Abo unterstützen. Sie werden bei jedem Laden neu gelost, wer mehr unterstützt, erscheint öfter. Deine Favoriten stehen immer darüber, darunter folgt die normale Liste.",
+              )}
+            </div>
+          </details>
+        ) : null}
+        <span className="count">
+          {rows.length === 1
+            ? tNodes("{n} Server##1", { n: <strong>{fmt(1)}</strong> })
+            : tNodes("{n} Server", { n: <strong>{fmt(rows.length)}</strong> })}
+        </span>
+      </div>
+
+      <VirtualRows
+        rows={listRows}
+        resetKey={`${q}|${map}|${maxPing}|${[...chips].join()}|${sort}`}
+        head={
+          showTop ? (
+            <div className="podium">
+              {top.map((l, i) => {
+                const s = p.servers.get(`${l.ip}:${l.queryPort}`)!;
+                const color = ["var(--gold)", "var(--silver)", "var(--bronze)"][i];
+                return (
+                  <button key={l.id} className="pod" onClick={() => p.onSelect(s.key)}>
+                    <div className="pod-bar" style={{ background: color }} />
+                    <div className="pod-in">
+                      <div className="pod-rank" style={{ color }}>
+                        #{i + 1}
+                      </div>
+                      <div className="pod-name">
+                        {shownName(l.name, l)}
+                        {l.verified ? <Verified /> : null}
+                      </div>
+                      <div className="pod-votes">
+                        <div className="num">{fmt(l.votes30)}</div>
+                        <div className="num-l">{t("Votes")}</div>
+                      </div>
+                      <div className="pod-meta">
+                        {s.map} · {perspective(s)} · {t("{players}/{max} Spieler", { players: fmt(s.players), max: s.maxPlayers })}
+                      </div>
+                      <div className="pod-banner">
+                        {l.banner ? <img src={l.banner} alt="" /> : <div className="ph">{l.name}</div>}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null
+        }
+        render={({ s, ad }) => (
+          <ServerRow
+            ad={ad}
+            s={s}
+            listed={p.listed.get(s.key)}
+            fav={p.favorites.has(s.key)}
+            selected={p.selected === s.key}
+            onSelect={() => p.onSelect(s.key)}
+            onFav={() => p.onFav(s.key)}
+            onPlay={() => (s.password ? p.onSelect(s.key) : p.onPlay(s, null))}
+            here={p.game?.server?.key === s.key ? p.game : null}
+            busy={isStarting(p.game)}
+          />
+        )}
+        empty={
+          isFav ? (
+            <div className="empty">
+              <b>{t("Noch keine Favoriten")}</b>
+              {t("Klick in der Liste auf den Stern neben einem Server.")}
+            </div>
+          ) : p.steamOk ? (
+            <div className="empty">
+              <b>{p.servers.size === 0 && p.loading ? t("Server werden geladen") : t("Kein Server passt")}</b>
+              {p.servers.size === 0 && p.loading
+                ? t("Steam schickt die Liste in Paketen.")
+                : p.loading
+                  ? t("Steam sucht noch nach weiteren Servern. Mit IP:Port findest du jeden Server sofort.")
+                  : t("Lockere die Filter oder such nach etwas anderem.")}
+              {filtered ? (
+                <button className="btn btn-sm btn-ghost" style={{ marginTop: 12 }} onClick={reset}>
+                  {t("Filter zurücksetzen")}
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <div className="empty">
+              <b>{t("Steam fehlt")}</b>
+              {t("Der Launcher braucht den laufenden Steam-Client mit DayZ im Konto.")}
+            </div>
+          )
+        }
+      />
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+
+function Detail(p: {
+  s: Server;
+  listed?: Listed;
+  fav: boolean;
+  onFav: () => void;
+  onClose: () => void;
+  onPlay: (s: Server, pw: string | null) => void;
+  busy: boolean;
+  playing: boolean;
+  say: (t: string, bad?: boolean) => void;
+}) {
+  const { s, listed } = p;
+  const [d, setD] = useState<Details | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [pw, setPw] = useState("");
+
+  useEffect(() => {
+    let off = false;
+    setD(null);
+    setErr(null);
+    api
+      .details(s.key)
+      .then((r) => !off && setD(r))
+      .catch((e) => !off && setErr(errText(e)));
+    return () => {
+      off = true;
+    };
+  }, [s.key]);
+
+  const missing = d ? d.mods.filter((m) => !m.installed) : [];
+  const rule = (k: string) => d?.rules.find(([n]) => n === k)?.[1];
+  const img = MAP_IMAGES[s.map];
+  const full = s.players >= s.maxPlayers && s.maxPlayers > 0;
+
+  let cta = full ? t("Warteschlange") : t("Spielen");
+  if (missing.length) cta = missing.length === 1 ? t("{n} Mod laden und spielen", { n: 1 }) : t("{n} Mods laden und spielen", { n: missing.length });
+
+  return (
+    <aside className="detail">
+      {listed?.banner ? (
+        <div className="d-hero banner">
+          <img src={listed.banner} alt="" />
+          <button className="d-close" onClick={p.onClose} title={t("Schließen")}>
+            ✕
+          </button>
+        </div>
+      ) : (
+        <div className="d-hero">
+          {img ? <img src={img} alt="" /> : null}
+          <button className="d-close" onClick={p.onClose} title={t("Schließen")}>
+            ✕
+          </button>
+        </div>
+      )}
+      <div className="d-in">
+        <div className="d-head">
+          {listed?.logo ? <img className="d-logo" src={listed.logo} alt="" /> : null}
+          <h2 className="d-name">
+            {shownName(s.name, listed)}
+            {listed?.verified ? <Verified /> : null}
+          </h2>
+        </div>
+        <div className="d-addr">
+          <code>
+            {s.ip}:{s.gamePort}
+          </code>
+          <button
+            className="link"
+            onClick={() => {
+              navigator.clipboard.writeText(`${s.ip}:${s.gamePort}`);
+              p.say(t("IP kopiert"));
+            }}
+          >
+            {t("IP kopieren")}
+          </button>
+          <button className="link" onClick={p.onFav}>
+            {p.fav ? `★ ${t("Favorit")}` : `☆ ${t("Favorit")}`}
+          </button>
+        </div>
+
+        <FriendsHere k={s.key} />
+
+        <div className="stats">
+          <div className="stat">
+            <div className="num">
+              {fmt(s.players)}
+              <small>/{s.maxPlayers}</small>
+            </div>
+            <div className="num-l">{s.kw.queue ? t("+{n} in der Warteschlange", { n: s.kw.queue }) : t("Spieler")}</div>
+          </div>
+          <div className="stat">
+            <Ping ms={s.ping} />
+            <div className="num-l" style={{ textAlign: "right" }}>
+              Ping
+            </div>
+          </div>
+          <div className="stat">
+            <div className="num">{s.kw.gameTime ?? "?"}</div>
+            <div className="num-l">{t("Uhrzeit im Spiel")}</div>
+          </div>
+        </div>
+
+        <PlaytimeCard k={s.key} />
+
+        <dl className="facts">
+          <dt>{t("Karte")}</dt>
+          <dd>{s.map}</dd>
+          <dt>{t("Ansicht")}</dt>
+          <dd>{s.kw.firstPerson ? t("Nur 1. Person") : t("1. und 3. Person")}</dd>
+          <dt>Hive</dt>
+          <dd>{s.kw.privateHive === false ? "Public Hive" : s.kw.privateHive ? "Private Hive" : "?"}</dd>
+          {s.kw.timeAccel ? (
+            <>
+              <dt>{t("Zeitraffer")}</dt>
+              <dd>
+                {t("Tag x{n}", { n: s.kw.timeAccel })}
+                {s.kw.nightAccel ? `, ${t("Nacht x{n}", { n: s.kw.nightAccel })}` : ""}
+              </dd>
+            </>
+          ) : null}
+          <dt>BattlEye</dt>
+          <dd>{s.kw.battleye ? t("Ja") : t("Nein")}</dd>
+          {rule("requiredVersion") ? (
+            <>
+              <dt>{t("Version")}</dt>
+              <dd>{gameVersion(rule("requiredVersion")!)}</dd>
+            </>
+          ) : null}
+        </dl>
+
+        <div className="play">
+          {s.password ? (
+            <input
+              className="input"
+              type="password"
+              placeholder={t("Server-Passwort")}
+              value={pw}
+              onChange={(e) => setPw(e.target.value)}
+            />
+          ) : null}
+          <button
+            className="btn btn-red btn-lg"
+            disabled={p.busy || p.playing || (s.password && !pw) || !!err}
+            onClick={() => p.onPlay(s, s.password ? pw : null)}
+          >
+            {p.playing ? t("Du spielst gerade hier") : cta}
+          </button>
+          <div className="play-note">
+            {d
+              ? missing.length
+                ? t("{size} Download über Steam, danach startet DayZ direkt auf dem Server.", { size: bytes(d.missingBytes) })
+                : d.mods.length
+                  ? t("Alle Mods sind da. Ein Klick und du bist drin.")
+                  : t("Vanilla Server, keine Mods nötig.")
+              : err
+                ? null
+                : t("Mods werden geprüft …")}
+          </div>
+          {err ? <div className="err">{err}</div> : null}
+        </div>
+
+        {listed ? (
+          <>
+            <h3 className="h3">
+              {t("Auf DZServerList")}{" "}
+              <span>
+                {listed.votes30 === 1
+                  ? t("{n} Vote in 30 Tagen", { n: fmt(1) })
+                  : t("{n} Votes in 30 Tagen", { n: fmt(listed.votes30) })}
+              </span>
+            </h3>
+            <PlayerChart id={listed.id} />
+            {listed.description ? <div className="desc">{listed.description}</div> : null}
+            <div className="links">
+              <button className="btn btn-sm btn-red" onClick={() => openUrl(`${SITE}/${lang}/server-list/${listed.id}`)}>
+                {t("Voten")}
+              </button>
+              {listed.discord ? (
+                <button className="btn btn-sm btn-ghost" onClick={() => openUrl(listed.discord!)}>
+                  Discord
+                </button>
+              ) : null}
+              {listed.website ? (
+                <button className="btn btn-sm btn-ghost" onClick={() => openUrl(listed.website!)}>
+                  {t("Webseite")}
+                </button>
+              ) : null}
+            </div>
+          </>
+        ) : null}
+
+        <h3 className="h3">
+          {t("Mods")}{" "}
+          <span>
+            {d
+              ? d.mods.length
+                ? `${d.mods.length} · ${
+                    missing.length
+                      ? missing.length === 1
+                        ? t("{n} fehlt", { n: 1 })
+                        : t("{n} fehlen", { n: missing.length })
+                      : t("alle da")
+                  }`
+                : t("keine")
+              : ""}
+          </span>
+        </h3>
+        {d ? (
+          <div className="mods">
+            {d.mods.map((m) => (
+              <button
+                className="mod"
+                key={m.workshopId}
+                title={t("Im Steam Workshop öffnen")}
+                onClick={() => api.openWorkshop(m.workshopId).catch((e) => p.say(errText(e), true))}
+              >
+                <i className={`dot ${m.installed ? "" : m.subscribed ? "wait" : "off"}`} />
+                <b>{m.title ?? m.name}</b>
+                <span>{m.installed ? t("installiert") : m.needsUpdate ? t("Update") : bytes(m.size)}</span>
+              </button>
+            ))}
+          </div>
+        ) : err ? null : (
+          <div className="muted">{t("Frage den Server …")}</div>
+        )}
+
+        {!listed ? (
+          <p className="muted" style={{ marginTop: 22 }}>
+            {tNodes("Dein Server? Trag ihn kostenlos auf {site} ein, dann erscheint hier dein Banner.", {
+              site: (
+                <button className="link" onClick={() => openUrl(`${SITE}/${lang}/server-list/new`)}>
+                  dzserverlist.com
+                </button>
+              ),
+            })}
+          </p>
+        ) : null}
+      </div>
+    </aside>
+  );
+}
+
+/** DayZ meldet die Version als "130" für 1.30. */
+function gameVersion(v: string): string {
+  return /^\d{3}$/.test(v) ? `${v[0]}.${v.slice(1)}` : v;
+}
+
+/** Schritte im Startfenster; Texte erst beim Rendern übersetzt */
+const steps = (): { stage: Progress["stage"]; label: string }[] => [
+  { stage: "rules", label: t("Server prüfen") },
+  { stage: "download", label: t("Mods laden") },
+  { stage: "launch", label: t("DayZ starten") },
+];
+
+function LaunchOverlay({
+  p,
+  g,
+  s,
+  listed,
+  onHide,
+}: {
+  p: Progress;
+  /** gesetzt, sobald DayZ selbst startet */
+  g: Game | null;
+  s: Server | null;
+  listed?: Listed;
+  onHide: () => void;
+}) {
+  // Geschwindigkeit geglättet aus den letzten Meldungen
+  const last = useRef<{ t: number; b: number } | null>(null);
+  const [speed, setSpeed] = useState(0);
+  useEffect(() => {
+    if (p.stage !== "download") {
+      last.current = null;
+      return;
+    }
+    const now = performance.now();
+    const prev = last.current;
+    if (prev && now - prev.t > 400 && p.bytes >= prev.b) {
+      const v = ((p.bytes - prev.b) / (now - prev.t)) * 1000;
+      setSpeed((old) => (old ? old * 0.6 + v * 0.4 : v));
+      last.current = { t: now, b: p.bytes };
+    } else if (!prev) last.current = { t: now, b: p.bytes };
+  }, [p.stage, p.bytes]);
+
+  const STEPS = steps();
+  const idx = STEPS.findIndex((x) => x.stage === p.stage);
+  const pct =
+    p.stage === "download" && p.total ? (p.bytesTotal ? p.bytes / p.bytesTotal : p.done / p.total) : g ? g.pct / 100 : 0;
+  const known = p.stage === "download" || g !== null;
+  const left = speed > 0 && p.bytesTotal > p.bytes ? Math.round((p.bytesTotal - p.bytes) / speed) : null;
+  const eta =
+    left === null
+      ? null
+      : left >= 60
+        ? t("{time} min", { time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` })
+        : t("{n} s", { n: left });
+  const hero = listed?.banner ?? (s ? MAP_IMAGES[s.map] : undefined);
+  const title =
+    p.stage === "rules" ? t("Server wird gefragt") : p.stage === "download" ? t("Mods werden geladen") : t("DayZ wird gerade gestartet");
+
+  return (
+    <div className="overlay">
+      <div className="launch launch2">
+        <div className={`launch-hero ${listed?.banner ? "banner" : ""}`}>
+          {hero ? <img src={hero} alt="" /> : null}
+          <div className="launch-srv">
+            {listed?.logo ? <img className="launch-logo" src={listed.logo} alt="" /> : null}
+            <div>
+              <small>{t("Verbinde mit")}</small>
+              <b>{s ? shownName(s.name, listed) : t("Server")}</b>
+            </div>
+          </div>
+        </div>
+        <div className="launch-body">
+          <ol className="steps">
+            {STEPS.map((x, i) => (
+              <li key={x.stage} className={i < idx ? "done" : i === idx ? "now" : ""}>
+                <i>{i < idx ? "✓" : i + 1}</i>
+                {x.label}
+              </li>
+            ))}
+          </ol>
+
+          <div className="launch-main">
+            <div>
+              <h2 className="h1">{title}</h2>
+              <p>
+                {p.stage === "rules"
+                  ? t("Welche Mods braucht der Server?")
+                  : p.stage === "download"
+                    ? p.current
+                      ? t("Lädt {name}", { name: p.current })
+                      : t("Steam bereitet den Download vor …")
+                    : g
+                      ? startText(g, !!s && s.maxPlayers > 0 && s.players >= s.maxPlayers)
+                      : t("Mods werden eingebunden, gleich geht's los.")}
+              </p>
+            </div>
+            {known ? <div className="launch-pct">{Math.floor(pct * 100)}%</div> : null}
+          </div>
+
+          <div className={`pbar big ${known ? "" : "ind"}`}>
+            <i style={{ width: `${Math.max(2, Math.round(pct * 100))}%` }} />
+          </div>
+
+          {p.stage === "download" ? (
+            <div className="launch-stats">
+              <div>
+                <b>
+                  {p.done}/{p.total}
+                </b>
+                <span>{t("Mods fertig")}</span>
+              </div>
+              <div>
+                <b>{p.bytesTotal ? `${bytes(p.bytes)}` : "…"}</b>
+                <span>{t("von {total}", { total: p.bytesTotal ? bytes(p.bytesTotal) : "?" })}</span>
+              </div>
+              <div>
+                <b>
+                  {speed > 0
+                    ? speed >= 1e6
+                      ? t("{n} MB/s", { n: (speed / 1e6).toLocaleString(locale(), { maximumFractionDigits: 1 }) })
+                      : t("{n} KB/s", { n: Math.round(speed / 1e3) })
+                    : "…"}
+                </b>
+                <span>{t("Tempo")}</span>
+              </div>
+              <div>
+                <b>{eta ?? "…"}</b>
+                <span>{t("Restzeit")}</span>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="launch-foot">
+            <span>
+              {g
+                ? t("Das dauert je nach Mods ein bis zwei Minuten. DayZ öffnet sich von selbst.")
+                : t("Steam lädt die Mods. Der Launcher bindet sie danach automatisch ein.")}
+            </span>
+            <button className="btn btn-sm btn-ghost" onClick={() => (g ? onHide() : api.cancelPlay())}>
+              {g ? t("Ausblenden") : t("Abbrechen")}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
