@@ -2,7 +2,7 @@
 
 A free, open source DayZ launcher for Windows, built with Rust, Tauri 2 and React. It shows the full DayZ server list together with the servers listed on [dzserverlist.com](https://dzserverlist.com), loads the mods a server needs and starts the game.
 
-**Download:** [dzserverlist.com/launcher](https://dzserverlist.com/launcher)
+**Download:** [dzserverlist.com/download](https://dzserverlist.com/en/download) or from the [releases on GitHub](https://github.com/006mi4/dzserverlist-launcher/releases/latest). It is the same file, so you can compare the SHA-256 checksum.
 
 ![Server list with votes, banners and favorites](docs/screenshots/servers.webp)
 
