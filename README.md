@@ -4,6 +4,8 @@ A free, open source DayZ launcher for Windows, built with Rust, Tauri 2 and Reac
 
 **Download:** [dzserverlist.com/launcher](https://dzserverlist.com/launcher)
 
+![Server list with votes, banners and favorites](docs/screenshots/servers.webp)
+
 ## Features
 
 - Full DayZ server list from your running Steam client, no API key needed.
@@ -14,6 +16,22 @@ A free, open source DayZ launcher for Windows, built with Rust, Tauri 2 and Reac
 - History with your last visit, and playtime per server, counted to the second.
 - Keeps counting playtime from the tray after you close the window. You can turn this off in the settings.
 - Ten languages.
+
+## Screenshots
+
+**Server details** with mod download and player history
+
+![Server details with mods and player history](docs/screenshots/details.webp)
+
+**History** with your last visit and playtime
+
+![History with playtime per server](docs/screenshots/history.webp)
+
+**Friends** who are playing right now, ready to join
+
+![Steam friends in DayZ](docs/screenshots/friends.webp)
+
+Names of players and friends in the screenshots are made up, and so is the playtime.
 
 ## Requirements
 
@@ -59,4 +77,4 @@ The launcher signs in to Steam as DayZ (app ID 221100), because only then it may
 
 The source code is available under the [MIT License](LICENSE).
 
-The license does not cover the names and logos of DZServerList. The map pictures in `public/maps` show DayZ terrains and belong to their respective owners. This is a community project and is not affiliated with Bohemia Interactive or Valve. DayZ is a trademark of Bohemia Interactive, Steam is a trademark of Valve Corporation.
+The license does not cover the names and logos of DZServerList. The map pictures in `public/maps` show DayZ terrains and belong to their respective owners, as do the server banners in the screenshots. This is a community project and is not affiliated with Bohemia Interactive or Valve. DayZ is a trademark of Bohemia Interactive, Steam is a trademark of Valve Corporation.
