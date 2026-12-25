@@ -3,7 +3,7 @@ import { fmt, shownName, type Game, type Listed, type Server } from "./api";
 import { FriendStack } from "./friends";
 import { isStarting } from "./game";
 import { t } from "./i18n";
-import { perspective, Ping, Players, Thumb } from "./parts";
+import { perspective, Ping, Players, Thumb, useDubious } from "./parts";
 
 const ROW_H = 70;
 const ROW_GAP = 6;
@@ -83,6 +83,7 @@ export function ServerRow(p: {
 }) {
   const { s, listed } = p;
   const full = s.players >= s.maxPlayers && s.maxPlayers > 0;
+  const dubious = useDubious(s);
   return (
     <div
       className={`row ${listed ? "listed" : ""} ${p.ad ? "row-ad" : ""} ${p.extra ? "row-extra" : ""} ${p.down ? "row-down" : ""}`}
@@ -109,6 +110,11 @@ export function ServerRow(p: {
         <div className="meta">
           {p.ad ? <span className="badge-ad">{t("Gesponsert")}</span> : null}
           <FriendStack k={s.key} />
+          {dubious && !p.down ? (
+            <span className="tag-dubious" title={dubiousText()}>
+              {t("Spielerzahl unglaubwürdig")}
+            </span>
+          ) : null}
           {listed ? (
             <span className="tag-listed">
               ★ {listed.votes30 === 1 ? t("{n} Vote", { n: fmt(1) }) : t("{n} Votes", { n: fmt(listed.votes30) })}
@@ -143,6 +149,9 @@ export function ServerRow(p: {
     </div>
   );
 }
+
+export const dubiousText = () =>
+  t("Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.");
 
 export function Verified() {
   return (

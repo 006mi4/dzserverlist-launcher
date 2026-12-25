@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Media {n} giocatori",
   "Höchstwert {n}": "Picco {n}",
   "Noch keine Daten in diesem Zeitraum.": "Ancora nessun dato per questo periodo.",
-  "Lade den Verlauf …": "Carico l'andamento …"
+  "Lade den Verlauf …": "Carico l'andamento …",
+  "Spielerzahl unglaubwürdig": "Numero di giocatori poco credibile",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Questo server segnala giocatori che molto probabilmente non esistono. Non rientra nel totale e in «Più giocatori» compare dopo gli altri.",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "Altri {n} server segnalano numeri di giocatori poco credibili e non sono contati qui."
 }

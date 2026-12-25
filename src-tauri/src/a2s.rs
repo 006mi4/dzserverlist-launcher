@@ -174,6 +174,57 @@ pub async fn probe(addrs: Vec<SocketAddrV4>, on_batch: impl Fn(Vec<ServerDto>) +
     ProbeResult { answered, dead: pending.into_keys().collect() }
 }
 
+const LIST_REQ: &[u8] = b"\xFF\xFF\xFF\xFFU";
+const LIST_TRIES: usize = 4;
+const LIST_WAIT: Duration = Duration::from_millis(700);
+
+/// Wie viele Spieler stehen auf der Spielerliste (A2S_PLAYER) der Server?
+/// Wer nicht antwortet, fehlt im Ergebnis. Gedacht für einige hundert Adressen.
+pub async fn player_lists(addrs: Vec<SocketAddrV4>) -> HashMap<SocketAddrV4, usize> {
+    let mut out = HashMap::new();
+    let Ok(sock) = bind() else { return out };
+    // Ohne gültige Challenge (hier -1) schickt der Server erst eine.
+    let mut open: HashMap<SocketAddrV4, [u8; 4]> = addrs.into_iter().map(|a| (a, [0xff; 4])).collect();
+    let ask = |a: SocketAddrV4, challenge: [u8; 4]| {
+        let _ = sock.try_send_to(&[LIST_REQ, &challenge].concat(), SocketAddr::V4(a));
+    };
+    let mut buf = [0u8; 2048];
+    for _ in 0..LIST_TRIES {
+        let todo: Vec<_> = open.iter().map(|(a, c)| (*a, *c)).collect();
+        for part in todo.chunks(PER_TICK) {
+            part.iter().for_each(|(a, c)| ask(*a, *c));
+            tokio::time::sleep(CHUNK_PAUSE).await;
+        }
+        let until = tokio::time::Instant::now() + LIST_WAIT;
+        while !open.is_empty() {
+            let Ok(got) = tokio::time::timeout_at(until, sock.recv_from(&mut buf)).await else { break };
+            // Fehler heißt unter Windows nur: Ein Port war zu. Weiter mit den übrigen.
+            let Ok((n, SocketAddr::V4(from))) = got else { continue };
+            let Some(challenge) = open.get_mut(&from) else { continue };
+            let data = &buf[..n];
+            if data.len() >= 9 && data[..5] == *b"\xFF\xFF\xFF\xFFA" {
+                challenge.copy_from_slice(&data[5..9]);
+                let c = *challenge;
+                ask(from, c);
+            } else if let Some(n) = parse_list_len(data) {
+                open.remove(&from);
+                out.insert(from, n);
+            }
+        }
+    }
+    out
+}
+
+/// Anzahl der Einträge einer A2S_PLAYER-Antwort. Lange Listen kommen geteilt,
+/// dann steht die Anzahl im ersten Teil.
+fn parse_list_len(data: &[u8]) -> Option<usize> {
+    let body = match data.get(..4)? {
+        [0xfe, 0xff, 0xff, 0xff] if data.get(9) == Some(&0) => data.get(12..)?,
+        _ => data,
+    };
+    body.strip_prefix(b"\xFF\xFF\xFF\xFFD")?.first().map(|n| *n as usize)
+}
+
 fn bind() -> std::io::Result<UdpSocket> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // Großer Empfangspuffer: tausende Antworten kommen fast gleichzeitig.
@@ -227,7 +278,7 @@ pub fn parse_info(data: &[u8], from: SocketAddrV4, ping: Duration) -> Option<Ser
     let _appid = r.u16()?;
     let players = r.u8()? as i32;
     let max_players = r.u8()? as i32;
-    let _bots = r.u8()?;
+    let bots = r.u8()? as i32;
     let _stype = r.u8()?;
     let _env = r.u8()?;
     let visibility = r.u8()?;
@@ -261,6 +312,7 @@ pub fn parse_info(data: &[u8], from: SocketAddrV4, ping: Duration) -> Option<Ser
         raw_map: map,
         players,
         max_players,
+        bots: Some(bots),
         ping: ping.as_millis().clamp(1, 9999) as u32,
         password: visibility == 1,
         version: 0,
@@ -309,6 +361,44 @@ mod tests {
     }
 
     #[test]
+    fn reads_player_list_length() {
+        let whole = b"\xFF\xFF\xFF\xFFD\x02\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0";
+        assert_eq!(parse_list_len(whole), Some(2));
+        assert_eq!(parse_list_len(b"\xFF\xFF\xFF\xFFD\0"), Some(0));
+        // geteilt: Kennung, 2 Teile, Teil 0 oder 1, Größe
+        let first = [b"\xFE\xFF\xFF\xFF\x07\0\0\0\x02\0\xE0\x04".as_slice(), b"\xFF\xFF\xFF\xFFD\x7F\0"].concat();
+        assert_eq!(parse_list_len(&first), Some(127));
+        assert_eq!(parse_list_len(b"\xFE\xFF\xFF\xFF\x07\0\0\0\x02\x01\xE0\x04rest of the list"), None);
+        // Challenge, Müll und zu kurze Pakete
+        for bad in [b"\xFF\xFF\xFF\xFFA\x01\x02\x03\x04".as_slice(), b"", b"\xFF\xFF", b"\xFF\xFF\xFF\xFFD", b"\xFE\xFF\xFF\xFF\x07\0\0\0\x01\0"] {
+            assert_eq!(parse_list_len(bad), None);
+        }
+    }
+
+    /// Ein Server mit Challenge, einer ohne, einer schweigt.
+    #[tokio::test]
+    async fn asks_for_player_lists() {
+        async fn fake(challenge: bool, n: u8) -> SocketAddrV4 {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let SocketAddr::V4(a) = s.local_addr().unwrap() else { unreachable!() };
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                while let Ok((len, from)) = s.recv_from(&mut b).await {
+                    assert_eq!(&b[..5], LIST_REQ);
+                    let known = !challenge || &b[5..len] == b"abcd";
+                    let reply = if known { [b"\xFF\xFF\xFF\xFFD".as_slice(), &[n]].concat() } else { b"\xFF\xFF\xFF\xFFAabcd".to_vec() };
+                    s.send_to(&reply, from).await.unwrap();
+                }
+            });
+            a
+        }
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(c) = silent.local_addr().unwrap() else { unreachable!() };
+        let (a, b) = (fake(true, 74).await, fake(false, 0).await);
+        assert_eq!(player_lists(vec![a, b, c]).await, HashMap::from([(a, 74), (b, 0)]));
+    }
+
+    #[test]
     fn parses_dayz_info() {
         let mut d = vec![0xff, 0xff, 0xff, 0xff, 0x49, 17];
         for s in ["My Server", "chernarusplus", "dayz", "DayZ"] {
@@ -316,7 +406,7 @@ mod tests {
             d.push(0);
         }
         d.extend_from_slice(&221100u32.to_le_bytes()[..2]);
-        d.extend_from_slice(&[42, 60, 0, b'd', b'w', 1, 1]);
+        d.extend_from_slice(&[42, 60, 7, b'd', b'w', 1, 1]);
         d.extend_from_slice(b"1.28.161464\0");
         d.push(0x80 | 0x20);
         d.extend_from_slice(&2302u16.to_le_bytes());
@@ -324,7 +414,7 @@ mod tests {
         let s = parse_info(&d, "1.2.3.4:27016".parse().unwrap(), Duration::from_millis(33)).unwrap();
         assert_eq!(s.key, "1.2.3.4:27016");
         assert_eq!(s.game_port, 2302);
-        assert_eq!((s.players, s.max_players, s.ping), (42, 60, 33));
+        assert_eq!((s.players, s.max_players, s.bots, s.ping), (42, 60, Some(7), 33));
         assert_eq!(s.map, "Chernarus");
         assert!(s.password && s.kw.first_person && s.kw.battleye);
         assert_eq!(s.kw.queue, Some(4));

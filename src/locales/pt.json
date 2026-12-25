@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Média de {n} jogadores",
   "Höchstwert {n}": "Pico {n}",
   "Noch keine Daten in diesem Zeitraum.": "Ainda não há dados deste período.",
-  "Lade den Verlauf …": "Carregando histórico …"
+  "Lade den Verlauf …": "Carregando histórico …",
+  "Spielerzahl unglaubwürdig": "Número de jogadores pouco confiável",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Este servidor informa jogadores que muito provavelmente não existem. Ele não entra no total e aparece depois dos outros em “Mais jogadores”.",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "Outros {n} servidores informam números de jogadores pouco confiáveis e não são contados aqui."
 }

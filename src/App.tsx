@@ -23,8 +23,9 @@ import {
   type UpdateInfo,
   type Status,
 } from "./api";
-import { MAP_IMAGES, Ping, perspective } from "./parts";
-import { ServerRow, Verified, VirtualRows } from "./row";
+import { MAP_IMAGES, Ping, perspective, TrustCtx, useDubious } from "./parts";
+import { assess, byPlayers, confirms, counts, type Trust } from "./plausible";
+import { dubiousText, ServerRow, Verified, VirtualRows } from "./row";
 import { HistoryPage } from "./history";
 import { PlayerChart } from "./chart";
 import { PlaytimeCard, PlaytimeCtx, usePlaytime } from "./playtime";
@@ -50,6 +51,9 @@ export default function App() {
   // Serverliste: Map im Ref, Version im State (10 000 Einträge, viele Pakete)
   const servers = useRef(new Map<string, Server>());
   const [rev, setRev] = useState(0);
+  // Bestätigt die Spielerliste die gemeldete Zahl? (plausible.ts)
+  const lists = useRef(new Map<string, boolean>());
+  const asking = useRef(false);
   const [loading, setLoading] = useState(false);
   const [probing, setProbing] = useState(false);
   // Während der Aktualisierung: welche Server schon frisch geantwortet haben
@@ -80,6 +84,8 @@ export default function App() {
   // Die Liste bleibt stehen und wird an Ort und Stelle aktualisiert.
   const refresh = useCallback(() => {
     setLoading(true);
+    // Wer nur gerade nicht geantwortet hat, bekommt eine neue Chance
+    for (const [k, ok] of lists.current) if (!ok) lists.current.delete(k);
     api
       .refresh()
       .then((started) => {
@@ -340,13 +346,26 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [listed]);
 
-  const total = servers.current.size;
-  const players = useMemo(() => {
-    let n = 0;
-    for (const s of servers.current.values()) n += s.players;
-    return n;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rev]);
+  // Gefälschte Einträge aus Steams Liste zählen weder als Server noch als Spieler
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const trust = useMemo(() => assess(servers.current.values(), lists.current), [rev]);
+  // Wer Bots meldet, muss seine Spielerzahl erst mit der Spielerliste belegen
+  useEffect(() => {
+    if (asking.current || !trust.ask.length) return;
+    const keys = trust.ask.slice(0, 400);
+    const claimed = new Map(keys.map((k) => [k, servers.current.get(k)?.players ?? 0]));
+    asking.current = true;
+    api
+      .playerLists(keys)
+      .then((got) => {
+        for (const k of keys) lists.current.set(k, confirms(got[k], claimed.get(k)!));
+        asking.current = false;
+        bump();
+      })
+      .catch(() => {
+        asking.current = false;
+      });
+  }, [trust, bump]);
 
   const sel = selected ? (servers.current.get(selected) ?? null) : null;
   const inDayz = friends.list.filter((f) => f.inDayz).length + (sl?.incoming?.length ?? 0);
@@ -374,7 +393,7 @@ export default function App() {
           DZ<span>SERVER</span>LIST <small>LAUNCHER</small>
         </div>
         <nav className="nav">
-          <NavBtn tab="servers" cur={tab} set={setTab} label={t("Server")} n={total ? fmt(total) : null} />
+          <NavBtn tab="servers" cur={tab} set={setTab} label={t("Server")} n={trust.servers ? fmt(trust.servers) : null} />
           <NavBtn tab="favorites" cur={tab} set={setTab} label={t("Favoriten")} n={favorites.size ? String(favorites.size) : null} />
           <NavBtn
             tab="friends"
@@ -411,6 +430,7 @@ export default function App() {
       </div>
       <FriendsCtx.Provider value={friends}>
       <PlaytimeCtx.Provider value={playtime}>
+      <TrustCtx.Provider value={trust}>
       <div className={`body ${sel && withDetail ? "with-detail" : ""}`}>
         {tab === "servers" || tab === "favorites" ? (
           <Browser
@@ -424,7 +444,7 @@ export default function App() {
             loading={loading}
             probing={probing}
             fresh={fresh.current?.size ?? 0}
-            players={players}
+            trust={trust}
             steamOk={steamOk}
             steamError={status?.steam.error ?? null}
             selected={selected}
@@ -487,6 +507,7 @@ export default function App() {
           />
         ) : null}
       </div>
+      </TrustCtx.Provider>
       </PlaytimeCtx.Provider>
       </FriendsCtx.Provider>
 
@@ -534,7 +555,7 @@ type BrowserProps = {
   loading: boolean;
   probing: boolean;
   fresh: number;
-  players: number;
+  trust: Trust;
   steamOk: boolean;
   steamError: string | null;
   selected: string | null;
@@ -614,16 +635,18 @@ function Browser(p: BrowserProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
 
-  // Alle Karten, die der Launcher gerade kennt, nach Anzahl Server
+  const { bad } = p.trust;
+  // Alle Karten, die der Launcher gerade kennt, nach Anzahl glaubwürdiger Server
   const maps = useMemo(() => {
     const m = new Map<string, number>();
-    for (const s of all) if (s.map) m.set(s.map, (m.get(s.map) ?? 0) + 1);
+    for (const s of all) if (s.map && counts(p.trust, s.key)) m.set(s.map, (m.get(s.map) ?? 0) + 1);
     return [...m.entries()].sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]));
-  }, [all]);
+  }, [all, p.trust]);
 
   // Erst sortieren, dann filtern: beim Tippen läuft nur noch der Filter (Echtzeit)
   const sorted = useMemo(() => {
     const votes = (s: Server) => p.listed.get(s.key)?.votes30 ?? -1;
+    const most = byPlayers(p.trust);
     const out = [...all];
     out.sort((a, b) => {
       switch (sort) {
@@ -632,13 +655,13 @@ function Browser(p: BrowserProps) {
         case "name":
           return collator.compare(a.name, b.name);
         case "votes":
-          return votes(b) - votes(a) || b.players - a.players;
+          return votes(b) - votes(a) || most(a, b);
         default:
-          return b.players - a.players || (a.ping || 9999) - (b.ping || 9999);
+          return most(a, b) || (a.ping || 9999) - (b.ping || 9999);
       }
     });
     return out;
-  }, [all, sort, p.listed]);
+  }, [all, p.trust, sort, p.listed]);
 
   const rows = useMemo(() => {
     const t0 = performance.now();
@@ -666,6 +689,9 @@ function Browser(p: BrowserProps) {
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sorted, q, map, maxPing, chips, p.listed, p.favorites, p.played, p.scope]);
+
+  // Angezeigte Anzahl wie oben ohne die unglaubwürdigen; findet eine Suche nur solche, zählen sie
+  const shownCount = useMemo(() => rows.reduce((n, s) => n + Number(counts(p.trust, s.key)), 0) || rows.length, [rows, p.trust]);
 
   // Eigene Favoriten stehen in der Serverliste ganz oben, in der gewählten Sortierung
   const favRows = useMemo(
@@ -710,13 +736,13 @@ function Browser(p: BrowserProps) {
       <div className="headrow">
         <div>
           <h1 className="h1">{isFav ? t("Favoriten") : t("DayZ Server")}</h1>
-          <p className="live">
+          <p className="live" title={bad.size ? t("{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.", { n: fmt(bad.size) }) : undefined}>
             {p.steamOk || p.servers.size > 0 ? (
               <>
                 <i className={`dot ${p.steamOk ? "" : "off"}`} />
                 {tNodes("{players} Spieler auf {servers} Servern", {
-                  players: <strong className="g">{fmt(p.players)}</strong>,
-                  servers: <strong>{fmt(p.servers.size)}</strong>,
+                  players: <strong className="g">{fmt(p.trust.players)}</strong>,
+                  servers: <strong>{fmt(p.trust.servers)}</strong>,
                 })}
                 {p.probing ? (
                   <span className="loading">
@@ -760,7 +786,7 @@ function Browser(p: BrowserProps) {
         <label className="sel">
           <span>{t("Karte")}</span>
           <select value={map ?? ""} onChange={(e) => setMap(e.target.value || null)}>
-            <option value="">{t("Alle Karten ({n})", { n: fmt(all.length) })}</option>
+            <option value="">{t("Alle Karten ({n})", { n: fmt(p.trust.servers) })}</option>
             {maps.map(([m, n]) => (
               <option key={m} value={m}>
                 {m} ({fmt(n)})
@@ -810,9 +836,9 @@ function Browser(p: BrowserProps) {
           </details>
         ) : null}
         <span className="count">
-          {rows.length === 1
+          {shownCount === 1
             ? tNodes("{n} Server##1", { n: <strong>{fmt(1)}</strong> })
-            : tNodes("{n} Server", { n: <strong>{fmt(rows.length)}</strong> })}
+            : tNodes("{n} Server", { n: <strong>{fmt(shownCount)}</strong> })}
         </span>
       </div>
 
@@ -930,6 +956,7 @@ function Detail(p: {
     };
   }, [s.key]);
 
+  const dubious = useDubious(s);
   const missing = d ? d.mods.filter((m) => !m.installed) : [];
   const rule = (k: string) => d?.rules.find(([n]) => n === k)?.[1];
   const img = MAP_IMAGES[s.map];
@@ -985,7 +1012,7 @@ function Detail(p: {
 
         <div className="stats">
           <div className="stat">
-            <div className="num">
+            <div className={`num ${dubious ? "dubious" : ""}`}>
               {fmt(s.players)}
               <small>/{s.maxPlayers}</small>
             </div>
@@ -1003,6 +1030,7 @@ function Detail(p: {
           </div>
         </div>
 
+        {dubious ? <p className="dubious-note">{dubiousText()}</p> : null}
         <PlaytimeCard k={s.key} />
 
         <dl className="facts">

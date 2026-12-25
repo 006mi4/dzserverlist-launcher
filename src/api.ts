@@ -24,6 +24,8 @@ export type Server = {
   rawMap: string;
   players: number;
   maxPlayers: number;
+  /** Bots laut Server, in players enthalten; null = noch unbekannt (alter Zwischenspeicher) */
+  bots: number | null;
   ping: number;
   password: boolean;
   version: number;
@@ -205,6 +207,8 @@ export const api = {
   refresh: () => invoke<boolean>("refresh_servers"),
   cached: () => invoke<{ servers: Server[]; probing: boolean }>("cached_servers"),
   ping: (key: string) => invoke<Server | null>("ping_server", { key }),
+  /** Einträge auf der Spielerliste je Server; wer nicht antwortet, fehlt */
+  playerLists: (keys: string[]) => invoke<Record<string, number>>("player_lists", { keys }),
   details: (key: string) => invoke<Details>("server_details", { key }),
   play: (s: Server, password: string | null) =>
     invoke<void>("play", {

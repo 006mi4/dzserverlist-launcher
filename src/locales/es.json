@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Media {n} jugadores",
   "Höchstwert {n}": "Máximo {n}",
   "Noch keine Daten in diesem Zeitraum.": "Aún no hay datos de este periodo.",
-  "Lade den Verlauf …": "Cargando el historial …"
+  "Lade den Verlauf …": "Cargando el historial …",
+  "Spielerzahl unglaubwürdig": "Número de jugadores poco creíble",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Este servidor informa de jugadores que muy probablemente no existen. No cuenta para el total y aparece detrás de los demás en «Más jugadores».",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "Otros {n} servidores informan de cifras de jugadores poco creíbles y no se cuentan aquí."
 }

@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Průměr hráčů: {n}",
   "Höchstwert {n}": "Maximum {n}",
   "Noch keine Daten in diesem Zeitraum.": "Za toto období zatím nejsou data.",
-  "Lade den Verlauf …": "Načítám historii …"
+  "Lade den Verlauf …": "Načítám historii …",
+  "Spielerzahl unglaubwürdig": "Nevěrohodný počet hráčů",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Tento server hlásí hráče, kteří s největší pravděpodobností neexistují. Nezapočítává se do celkového počtu a v řazení „Nejvíc hráčů“ je až za ostatními.",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "Další servery s nevěrohodným počtem hráčů: {n}. Tady se nezapočítávají."
 }

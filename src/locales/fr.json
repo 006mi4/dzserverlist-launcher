@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Moy. {n} joueurs",
   "Höchstwert {n}": "Max. {n}",
   "Noch keine Daten in diesem Zeitraum.": "Pas encore de données pour cette période.",
-  "Lade den Verlauf …": "Chargement de l'historique …"
+  "Lade den Verlauf …": "Chargement de l'historique …",
+  "Spielerzahl unglaubwürdig": "Nombre de joueurs peu crédible",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Ce serveur annonce des joueurs qui n'existent très probablement pas. Il n'est pas compté dans le total et passe après les autres dans « Plus de joueurs ».",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "{n} autres serveurs annoncent un nombre de joueurs peu crédible et ne sont pas comptés ici."
 }

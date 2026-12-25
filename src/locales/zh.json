@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "平均 {n} 名玩家",
   "Höchstwert {n}": "最高 {n}",
   "Noch keine Daten in diesem Zeitraum.": "该时段暂无数据。",
-  "Lade den Verlauf …": "正在加载走势…"
+  "Lade den Verlauf …": "正在加载走势…",
+  "Spielerzahl unglaubwürdig": "玩家数不可信",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "该服务器上报的玩家很可能并不存在。它不计入总数，按“玩家最多”排序时排在其他服务器之后。",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "另有 {n} 个服务器上报的玩家数不可信，未计入此处。"
 }

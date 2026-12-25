@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Śr. liczba graczy: {n}",
   "Höchstwert {n}": "Maksimum {n}",
   "Noch keine Daten in diesem Zeitraum.": "Brak danych z tego okresu.",
-  "Lade den Verlauf …": "Wczytywanie historii …"
+  "Lade den Verlauf …": "Wczytywanie historii …",
+  "Spielerzahl unglaubwürdig": "Niewiarygodna liczba graczy",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Ten serwer zgłasza graczy, którzy najprawdopodobniej nie istnieją. Nie wlicza się do sumy, a w sortowaniu „Najwięcej graczy” jest za pozostałymi.",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "Inne serwery z niewiarygodną liczbą graczy: {n}. Nie są tu wliczane."
 }

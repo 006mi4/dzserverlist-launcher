@@ -1,4 +1,5 @@
 import type { Friend, Server } from "./api";
+import { assess, counts } from "./plausible";
 
 /**
  * Vorführmodus für Screenshots und Werbematerial (nur `npm run tauri dev` mit
@@ -32,7 +33,8 @@ function avatar(name: string, color: string): string {
 
 /** Erfundene Freunde: drei in DayZ auf echten, gut besuchten Servern, der Rest gemischt. */
 export function demoFriends(servers: Map<string, Server>): { list: Friend[]; avatars: Record<string, string> } {
-  const busy = [...servers.values()].filter((s) => !s.password && s.players > 20 && s.players < s.maxPlayers).sort((a, b) => b.players - a.players);
+  const trust = assess(servers.values());
+  const busy = [...servers.values()].filter((s) => counts(trust, s.key) && !s.password && s.players > 20 && s.players < s.maxPlayers).sort((a, b) => b.players - a.players);
   const pick = [busy[3], busy[11], busy[11]].filter(Boolean);
   const states = ["play", "play", "play", "online", "online", "away", "online", "offline", "offline", "offline", "offline", "offline"];
   const list: Friend[] = NAMES.map(([name], i) => {

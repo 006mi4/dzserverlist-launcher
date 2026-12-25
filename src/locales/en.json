@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "Avg {n} players",
   "Höchstwert {n}": "Peak {n}",
   "Noch keine Daten in diesem Zeitraum.": "No data for this period yet.",
-  "Lade den Verlauf …": "Loading history …"
+  "Lade den Verlauf …": "Loading history …",
+  "Spielerzahl unglaubwürdig": "Player count not credible",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "This server reports players that most likely do not exist. It does not count towards the total and is listed after the others under “Most players”.",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "{n} more servers report player counts that are not credible and are not included here."
 }

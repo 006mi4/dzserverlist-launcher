@@ -46,6 +46,7 @@ npm run tauri dev                      # development
 npm run tauri build -- --no-bundle     # dzlauncher.exe in src-tauri/target/release
 npm run typecheck
 node scripts/i18n-check.mjs            # translations
+npm test                               # rule for implausible player counts (Node.js 24)
 cd src-tauri && cargo test --lib       # unit tests
 ```
 
@@ -63,6 +64,7 @@ Official installers and updates are signed. The launcher only installs an update
 - `src-tauri/src/instance.rs`, `background.rs`: main process, window and tray.
 - `src-tauri/src/listing.rs`, `account.rs`: dzserverlist.com.
 - `src-tauri/src/update.rs`: signed self-update.
+- `src/plausible.ts`: which servers report made-up player counts. They do not count towards the total and rank last.
 - `src/`: user interface (React). Texts are written in German and translated in `src/locales`.
 
 The launcher signs in to Steam as DayZ (app ID 221100), because only then it may query the DayZ server list and load workshop mods. Steam therefore shows "playing DayZ" while the window is open. Only the window process connects to Steam. The main process starts the window, waits for it, and keeps counting playtime from the tray once the window is closed.

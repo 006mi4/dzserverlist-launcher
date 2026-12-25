@@ -616,6 +616,20 @@ a {
 .lock {
   color: var(--yellow);
 }
+.tag-dubious {
+  color: var(--yellow);
+  font-weight: 700;
+}
+.pl.dubious,
+.num.dubious {
+  opacity: 0.45;
+}
+.dubious-note {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--yellow);
+}
 .pl {
   display: flex;
   flex-direction: column;

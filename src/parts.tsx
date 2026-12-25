@@ -1,5 +1,13 @@
+import { createContext, useContext } from "react";
 import type { Listed, Server } from "./api";
 import { fmt, initials } from "./api";
+import { NO_TRUST, type Trust } from "./plausible";
+
+/** Bewertung der Spielerzahlen (plausible.ts) für Zeilen und Details */
+export const TrustCtx = createContext<Trust>(NO_TRUST);
+
+/** Meldet dieser Server Spieler, die es wohl nicht gibt? */
+export const useDubious = (s: Server) => useContext(TrustCtx).bad.has(s.key) && s.players > 0;
 
 export const MAP_IMAGES: Record<string, string> = {
   Chernarus: "/maps/map_chernarus.jpg",
@@ -22,8 +30,9 @@ export function Segments({ players, max }: { players: number; max: number }) {
 }
 
 export function Players({ s }: { s: Server }) {
+  const dubious = useDubious(s);
   return (
-    <div className="pl">
+    <div className={`pl ${dubious ? "dubious" : ""}`}>
       <div className="num">
         {fmt(s.players)}
         <small>/{s.maxPlayers}</small>

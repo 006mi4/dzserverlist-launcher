@@ -20,6 +20,7 @@ function stub(e: Entry): Server {
     rawMap: e.map,
     players: 0,
     maxPlayers: 0,
+    bots: null,
     ping: 0,
     password: false,
     version: 0,

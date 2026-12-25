@@ -42,6 +42,10 @@ pub struct ServerDto {
     pub raw_map: String,
     pub players: i32,
     pub max_players: i32,
+    /// Bots laut Server, in `players` enthalten. DayZ selbst meldet immer 0.
+    /// None: Eintrag aus einem alten Zwischenspeicher ohne dieses Feld
+    #[serde(default)]
+    pub bots: Option<i32>,
     pub ping: u32,
     pub password: bool,
     pub version: i32,
@@ -61,6 +65,7 @@ impl ServerDto {
             raw_map: it.map.clone(),
             players: it.players.max(0),
             max_players: it.max_players.max(0),
+            bots: Some(it.bot_players.max(0)),
             ping: it.ping.as_millis().min(9999) as u32,
             password: it.have_password,
             version: it.server_version,
@@ -251,7 +256,16 @@ pub fn spawn(sink: ListSink) -> SteamHandle {
     SteamHandle { tx }
 }
 
+/// Steam liefert je Abfrage höchstens 10 000 Server. Gemessen am 25.12.2026:
+/// Ohne Filter waren davon nur 65 echt, der Rest gefälschte Einträge. Mit
+/// `hasplayers` zählt Steam die Spieler selbst (angemeldete Konten), dort kamen
+/// 3 191 echte und 6 gefälschte. Deshalb zuerst diese Liste, danach die
+/// ungefilterte, die auch leere Server findet.
+const LIST_STAGES: [&[(&str, &str)]; 2] = [&[("hasplayers", "1")], &[]];
+
 struct ListState {
+    /// Index in LIST_STAGES
+    stage: usize,
     req: Option<Arc<Mutex<ServerListRequest>>>,
     buf: Rc<RefCell<Vec<ServerDto>>>,
     count: Rc<RefCell<usize>>,
@@ -308,15 +322,47 @@ fn run(rx: Receiver<Cmd>, sink: ListSink) {
                 st.last_flush = Instant::now();
             }
             if finished {
-                crate::perf(&format!("list done {}", *st.count.borrow()));
-                (sink.on_done)(*st.count.borrow());
+                let n = *st.count.borrow();
+                let next = st.stage + 1;
+                crate::perf(&format!("list stage {} done {n}", st.stage));
                 if let Some(req) = st.req.take() {
                     let _ = req.lock().map(|mut r| r.release());
                 }
-                list = None;
+                list = client.as_ref().and_then(|c| request_list(c, next, n));
+                if list.is_none() {
+                    (sink.on_done)(n);
+                }
             }
         }
     }
+}
+
+/// Startet die Abfrage `stage` aus LIST_STAGES. `count` zählt über alle Stufen
+/// weiter. None, wenn es die Stufe nicht gibt oder Steam ablehnt.
+fn request_list(c: &Client, stage: usize, count: usize) -> Option<ListState> {
+    let filters: HashMap<&str, &str> = LIST_STAGES.get(stage)?.iter().copied().collect();
+    let buf = Rc::new(RefCell::new(Vec::new()));
+    let count = Rc::new(RefCell::new(count));
+    let done = Rc::new(RefCell::new(false));
+    let (b1, c1, d1) = (buf.clone(), count.clone(), done.clone());
+    let callbacks = ServerListCallbacks::new(
+        Box::new(move |req, idx| {
+            let item = req.lock().ok().and_then(|r| r.get_server_details(idx).ok());
+            if let Some(item) = item {
+                b1.borrow_mut().push(ServerDto::from_item(&item));
+                *c1.borrow_mut() += 1;
+            }
+        }),
+        Box::new(|_req, _idx| {}),
+        Box::new(move |_req, _resp| {
+            *d1.borrow_mut() = true;
+        }),
+    );
+    let req = c
+        .matchmaking_servers()
+        .internet_server_list(steamworks::AppId(DAYZ_APP_ID), &filters, callbacks)
+        .ok()?;
+    Some(ListState { stage, req: Some(req), buf, count, done, last_flush: Instant::now() })
 }
 
 fn handle(
@@ -362,33 +408,10 @@ fn handle(
                     }
                 }
             }
-            let buf = Rc::new(RefCell::new(Vec::new()));
-            let count = Rc::new(RefCell::new(0usize));
-            let done = Rc::new(RefCell::new(false));
-            let (b1, c1, d1) = (buf.clone(), count.clone(), done.clone());
-            let callbacks = ServerListCallbacks::new(
-                Box::new(move |req, idx| {
-                    let item = req.lock().ok().and_then(|r| r.get_server_details(idx).ok());
-                    if let Some(item) = item {
-                        b1.borrow_mut().push(ServerDto::from_item(&item));
-                        *c1.borrow_mut() += 1;
-                    }
-                }),
-                Box::new(|_req, _idx| {}),
-                Box::new(move |_req, _resp| {
-                    *d1.borrow_mut() = true;
-                }),
-            );
-            let filters: HashMap<&str, &str> = HashMap::new();
-            let req = c
-                .matchmaking_servers()
-                .internet_server_list(steamworks::AppId(DAYZ_APP_ID), &filters, callbacks)
-                .ok();
-            if req.is_none() {
+            *list = request_list(c, 0, 0);
+            if list.is_none() {
                 (sink.on_done)(0);
-                return;
             }
-            *list = Some(ListState { req, buf, count, done, last_flush: Instant::now() });
         }
 
         Cmd::Ping(addr, reply) => {

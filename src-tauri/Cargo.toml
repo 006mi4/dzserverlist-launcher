@@ -1,6 +1,6 @@
 [package]
 name = "dzlauncher"
-version = "0.8.1"
+version = "0.8.2"
 license = "MIT"
 description = "DZServerList Launcher for DayZ"
 edition = "2021"

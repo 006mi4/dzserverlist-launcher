@@ -124,11 +124,12 @@ fn start_probe(h: AppHandle, k: Arc<Known>) -> bool {
         return false;
     }
     let recent = k.last_probe.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-    // Server mit Spielern zuerst: die stehen oben in der Liste.
-    let mut by_players: Vec<(i32, SocketAddrV4)> = k
+    // Server mit Spielern zuerst: die stehen oben in der Liste. Wer Bots
+    // meldet, steht dort nicht (src/plausible.ts) und kommt danach dran.
+    let mut by_players: Vec<((bool, i32), SocketAddrV4)> = k
         .map
         .lock()
-        .map(|m| m.values().filter_map(|s| Some((s.players, steam::parse_key(&s.key)?))).collect())
+        .map(|m| m.values().filter_map(|s| Some(((s.bots.unwrap_or(0) == 0, s.players), steam::parse_key(&s.key)?))).collect())
         .unwrap_or_default();
     by_players.sort_by(|a, b| b.0.cmp(&a.0));
     let addrs: Vec<SocketAddrV4> = by_players.into_iter().map(|(_, a)| a).collect();
@@ -315,6 +316,13 @@ fn refresh_servers(handle: AppHandle, app: State<'_, App>) -> Result<bool, Strin
 async fn ping_server(app: State<'_, App>, key: String) -> Result<Option<ServerDto>, String> {
     let addr = steam::parse_key(&key).ok_or_else(|| msg("Ungültige Adresse", &[]))?;
     ask(&app.steam, 8, |tx| Cmd::Ping(addr, tx)).await
+}
+
+/// Länge der Spielerliste je Server. Wer nicht antwortet, fehlt.
+#[tauri::command]
+async fn player_lists(keys: Vec<String>) -> HashMap<String, usize> {
+    let addrs = keys.iter().filter_map(|k| steam::parse_key(k)).collect();
+    a2s::player_lists(addrs).await.into_iter().map(|(a, n)| (a.to_string(), n)).collect()
 }
 
 #[derive(Serialize)]
@@ -950,6 +958,7 @@ pub fn run() {
             update::app_version,
             update::update_channel,
             ping_server,
+            player_lists,
             server_details,
             play,
             cancel_play,

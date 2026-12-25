@@ -329,5 +329,8 @@
   "Ø {n} Spieler": "В среднем игроков: {n}",
   "Höchstwert {n}": "Максимум {n}",
   "Noch keine Daten in diesem Zeitraum.": "За этот период данных пока нет.",
-  "Lade den Verlauf …": "Загрузка истории …"
+  "Lade den Verlauf …": "Загрузка истории …",
+  "Spielerzahl unglaubwürdig": "Недостоверное число игроков",
+  "Dieser Server meldet Spieler, die es sehr wahrscheinlich nicht gibt. Er zählt nicht zur Gesamtzahl und steht bei „Meiste Spieler“ hinter den anderen.": "Этот сервер сообщает об игроках, которых, скорее всего, нет. Он не входит в общее число и при сортировке «Больше игроков» стоит после остальных.",
+  "{n} weitere Server melden unglaubwürdige Spielerzahlen und zählen hier nicht mit.": "Ещё серверов с недостоверным числом игроков: {n}. Здесь они не учитываются."
 }
