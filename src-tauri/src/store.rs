@@ -1,5 +1,6 @@
 //! Lokale Einstellungen, Favoriten und Verlauf (eine JSON-Datei im
-//! App-Datenordner). Passwörter werden nie gespeichert.
+//! App-Datenordner). Passwörter stehen hier nie, nur für welche Server eines
+//! gemerkt ist; es selbst liegt im Windows-Tresor (passwords.rs).
 
 use std::fs;
 use std::path::PathBuf;
@@ -23,17 +24,25 @@ pub struct Settings {
     pub close_quits: bool,
 }
 
-/// Menü des Symbols neben der Uhr, in der Sprache der Oberfläche
+/// Texte für Menü und Meldungen außerhalb des Fensters, in der Sprache der Oberfläche
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct TrayText {
     pub open: String,
     pub quit: String,
+    /// Meldung "Platz frei" (slots.rs): Überschrift und Hinweis
+    pub slot_title: String,
+    pub slot_hint: String,
 }
 
 impl Default for TrayText {
     fn default() -> Self {
-        TrayText { open: "Open DZServerList Launcher".into(), quit: "Quit".into() }
+        TrayText {
+            open: "Open DZServerList Launcher".into(),
+            quit: "Quit".into(),
+            slot_title: "A slot is free".into(),
+            slot_hint: "Click here to join".into(),
+        }
     }
 }
 
@@ -92,6 +101,16 @@ pub struct HistoryEntry {
     pub at: u64,
 }
 
+/// Voller Server, auf den der Spieler wartet
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Watch {
+    pub key: String,
+    pub name: String,
+    /// Unix-Sekunden
+    pub at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Data {
@@ -101,6 +120,12 @@ pub struct Data {
     /// Dauer der Abschnitte beim letzten DayZ-Start in Sekunden (game.rs)
     pub launch_times: Option<[u32; 3]>,
     pub tray: TrayText,
+    /// Ausgeblendete Server
+    pub hidden: Vec<String>,
+    /// Server, deren Passwort im Windows-Tresor liegt
+    pub passwords: Vec<String>,
+    /// "Sag Bescheid, wenn ein Platz frei ist"
+    pub watch: Vec<Watch>,
 }
 
 pub struct Store {
@@ -134,19 +159,19 @@ impl Store {
         fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
     }
 
-    pub fn toggle_favorite(&self, key: &str) -> Result<bool, String> {
-        let on = {
-            let mut d = self.data.lock().map_err(|e| e.to_string())?;
-            if let Some(i) = d.favorites.iter().position(|k| k == key) {
-                d.favorites.remove(i);
-                false
-            } else {
-                d.favorites.push(key.to_string());
-                true
-            }
-        };
+    /// Ändert die Daten und speichert sie.
+    pub fn change<T>(&self, f: impl FnOnce(&mut Data) -> T) -> Result<T, String> {
+        let out = f(&mut *self.data.lock().map_err(|e| e.to_string())?);
         self.save()?;
-        Ok(on)
+        Ok(out)
+    }
+
+    pub fn toggle_favorite(&self, key: &str) -> Result<bool, String> {
+        self.change(|d| toggle(&mut d.favorites, key))
+    }
+
+    pub fn toggle_hidden(&self, key: &str) -> Result<bool, String> {
+        self.change(|d| toggle(&mut d.hidden, key))
     }
 
     pub fn add_history(&self, e: HistoryEntry) -> Result<(), String> {
@@ -157,5 +182,39 @@ impl Store {
             d.history.truncate(50);
         }
         self.save()
+    }
+}
+
+/// Nimmt `key` auf oder heraus. true: steht jetzt in der Liste.
+fn toggle(list: &mut Vec<String>, key: &str) -> bool {
+    let n = list.len();
+    list.retain(|k| k != key);
+    let on = list.len() == n;
+    if on {
+        list.push(key.to_string());
+    }
+    on
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_files_still_load() {
+        // Stand 0.8.2: keine der neuen Listen, Menütexte ohne Meldung
+        let old = r#"{"settings":{"profileName":"Tim"},"favorites":["1.1.1.1:1"],"history":[],"launchTimes":[1,2,3],"tray":{"open":"Auf","quit":"Zu"}}"#;
+        let d: Data = serde_json::from_str(old).unwrap();
+        assert_eq!((d.settings.profile_name.as_str(), d.favorites.len()), ("Tim", 1));
+        assert!(d.hidden.is_empty() && d.passwords.is_empty() && d.watch.is_empty());
+        assert_eq!((d.tray.open.as_str(), d.tray.slot_title.as_str()), ("Auf", "A slot is free"));
+    }
+
+    #[test]
+    fn toggles() {
+        let mut l = vec![];
+        assert!(toggle(&mut l, "a") && toggle(&mut l, "b"));
+        assert!(!toggle(&mut l, "a"));
+        assert_eq!(l, ["b"]);
     }
 }

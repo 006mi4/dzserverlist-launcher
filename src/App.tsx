@@ -1,44 +1,52 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import {
   api,
   bytes,
   fmt,
+  joinLink,
   onBatch,
   onDone,
   onGame,
+  onJoin,
   onProbed,
   onProgress,
+  onSlotFree,
   shownName,
   SITE,
   type Data,
-  type Details,
   type Friend,
   type Game,
   type Listed,
   type Progress,
   type Server,
+  type SlotFree,
   type SlSync,
   type UpdateInfo,
   type Status,
 } from "./api";
-import { MAP_IMAGES, Ping, perspective, TrustCtx, useDubious } from "./parts";
+import { MAP_IMAGES, ModThumb, Ping, perspective, TrustCtx, useDubious } from "./parts";
 import { assess, byPlayers, confirms, counts, type Trust } from "./plausible";
 import { dubiousText, ServerRow, Verified, VirtualRows } from "./row";
 import { HistoryPage } from "./history";
 import { PlayerChart } from "./chart";
 import { PlaytimeCard, PlaytimeCtx, usePlaytime } from "./playtime";
 import { DEMO, DEMO_PERSONA, demoFriends } from "./demo";
-import { DayzDirDialog, ModsPage, SettingsPage } from "./pages";
+import { InstalledCtx, JoinDialog, PlayBox, SlotBar, useDetails, type Installed, type PlayFn, type PlayProps } from "./join";
+import { ContextMenu, type MenuAt, type MenuItem, type OpenMenu } from "./menu";
+import { ModChips, ModFilter, modsMatch, useModIndex, type ModPick } from "./modfilter";
+import { ModsPage } from "./mods";
+import { DayzDirDialog, SettingsPage } from "./pages";
 import { UpdateBar } from "./update";
 import { GameBar, isStarting, startText } from "./game";
 import { FriendsCtx, FriendsHere, FriendsPage, friendsByServer, slAsFriends, type FriendsInfo } from "./friends";
 import { errText, lang, locale, t, tNodes } from "./i18n";
+import { longVersion } from "./version";
 
 type Tab = "servers" | "favorites" | "friends" | "history" | "mods" | "settings";
 type Sort = "players" | "ping" | "votes" | "name";
-type Chip = "listed" | "played" | "1pp" | "3pp" | "modded" | "vanilla" | "free" | "nopw" | "empty";
+type Chip = "listed" | "played" | "1pp" | "3pp" | "modded" | "vanilla" | "free" | "nopw" | "empty" | "exp" | "hidden";
 
 const collator = new Intl.Collator(locale(), { sensitivity: "base", numeric: true });
 
@@ -191,7 +199,14 @@ export default function App() {
   const playtime = usePlaytime();
   // Symbol neben der Uhr in der Sprache der Oberfläche
   useEffect(() => {
-    api.setTrayText(t("DZServerList Launcher öffnen"), t("Ganz beenden")).catch(() => {});
+    api
+      .setTrayText({
+        open: t("DZServerList Launcher öffnen"),
+        quit: t("Ganz beenden"),
+        slotTitle: t("Platz frei"),
+        slotHint: t("Klick hier, um beizutreten."),
+      })
+      .catch(() => {});
   }, []);
 
   const favorites = useMemo(() => new Set(data?.favorites ?? []), [data]);
@@ -200,10 +215,66 @@ export default function App() {
     [data, playtime],
   );
 
-  const toggleFav = useCallback(async (key: string) => {
-    await api.toggleFavorite(key);
-    setData(await api.data());
+  const hidden = useMemo(() => new Set(data?.hidden ?? []), [data]);
+  const saved = useMemo(() => new Set(data?.passwords ?? []), [data]);
+  const watched = useMemo(() => new Set((data?.watch ?? []).map((w) => w.key)), [data]);
+  // Server, deren Mods beim Aufräumen zählen
+  const mine = useMemo(() => [...new Set([...favorites, ...played, ...watched])], [favorites, played, watched]);
+
+  /** Etwas im Rust-Teil ändern und den neuen Stand holen */
+  const change = useCallback(
+    async (what: Promise<unknown>) => {
+      try {
+        await what;
+      } catch (e) {
+        say(errText(e), true);
+      }
+      setData(await api.data());
+    },
+    [say],
+  );
+  const toggleFav = useCallback((key: string) => change(api.toggleFavorite(key)), [change]);
+
+  const installed: Installed = useMemo(
+    () => ({ version: status?.gameVersion ?? null, exp: status?.exp ?? false, expVersion: status?.expVersion ?? null }),
+    [status?.gameVersion, status?.exp, status?.expVersion],
+  );
+
+  // Beitritts-Link: Der Rust-Teil hält den Server bereit, bis die Oberfläche ihn holt
+  const [join, setJoin] = useState<string | null>(null);
+  const [slot, setSlot] = useState<SlotFree | null>(null);
+  useEffect(() => {
+    const take = () => api.takeJoin().then((k) => k && setJoin(k)).catch(() => {});
+    const subs = [
+      onJoin(take),
+      onSlotFree((s) => {
+        setSlot(s);
+        api.data().then(setData).catch(() => {});
+      }),
+    ];
+    subs[0].then(take);
+    return () => {
+      subs.forEach((p) => p.then((un) => un()));
+    };
   }, []);
+  const closeJoin = useCallback(() => setJoin(null), []);
+
+  const copy = useCallback(
+    (text: string, done: string) => {
+      navigator.clipboard.writeText(text).then(
+        () => say(done),
+        () => say(t("Kopieren hat nicht geklappt"), true),
+      );
+    },
+    [say],
+  );
+
+  const [menu, setMenu] = useState<MenuAt | null>(null);
+  const openMenu: OpenMenu = useCallback((e, s) => {
+    e.preventDefault();
+    setMenu({ x: e.clientX, y: e.clientY, s });
+  }, []);
+  const closeMenu = useCallback(() => setMenu(null), []);
 
   // Steam-Freunde: Steam hält die Daten lokal, die Abfrage kostet fast nichts.
   const [friendList, setFriendList] = useState<Friend[] | null>(null);
@@ -303,12 +374,14 @@ export default function App() {
   }, [listed, ensureServer]);
 
   const play = useCallback(
-    async (s: Server, password: string | null) => {
+    async (s: Server, password: string | null, remember = false) => {
+      setJoin(null);
+      setSlot((x) => (x?.key === s.key ? null : x));
       setLaunching(s);
       setHideStart(false);
       setProgress({ stage: "rules", done: 0, total: 0, bytes: 0, bytesTotal: 0, current: null });
       try {
-        await api.play(s, password);
+        await api.play(s, password, remember);
         setData(await api.data());
       } catch (e) {
         say(errText(e), true);
@@ -386,7 +459,33 @@ export default function App() {
     if (gameKey) ensureServer(gameKey);
   }, [gameKey, ensureServer]);
 
+  const playProps = (s: Server): PlayProps => ({
+    onPlay: play,
+    busy: progress !== null || starting,
+    playing: game?.phase === "playing" && gameKey === s.key,
+    saved: saved.has(s.key),
+    onForget: () => change(api.forgetPassword(s.key)),
+    watched: watched.has(s.key),
+    onWatch: (on) => change(api.watchSlot(s.key, shownName(s.name, listed.get(s.key)), on)),
+  });
+  const menuItems = (s: Server): MenuItem[] => [
+    { label: favorites.has(s.key) ? t("Aus Favoriten entfernen") : t("Zu Favoriten"), run: () => toggleFav(s.key) },
+    { label: t("Beitritts-Link kopieren"), run: () => copy(joinLink(s.key), t("Link kopiert")) },
+    ...(s.gamePort ? [{ label: t("IP kopieren"), run: () => copy(`${s.ip}:${s.gamePort}`, t("IP kopiert")) }] : []),
+    hidden.has(s.key)
+      ? { label: t("Wieder einblenden"), run: () => change(api.toggleHidden(s.key)) }
+      : {
+          label: t("Server ausblenden"),
+          run: () => {
+            if (selected === s.key) setSelected(null);
+            change(api.toggleHidden(s.key)).then(() => say(t("Ausgeblendet. Über den Filter „Ausgeblendete“ holst du ihn zurück.")));
+          },
+        },
+  ];
+  const joinServer = join ? (servers.current.get(join) ?? null) : null;
+
   return (
+    <InstalledCtx.Provider value={installed}>
     <div className="app">
       <header className="top">
         <div className="logo">
@@ -427,6 +526,7 @@ export default function App() {
             onOpen={openServer}
           />
         ) : null}
+        {slot ? <SlotBar slot={slot} onJoin={() => (setJoin(slot.key), setSlot(null))} onClose={() => setSlot(null)} /> : null}
       </div>
       <FriendsCtx.Provider value={friends}>
       <PlaytimeCtx.Provider value={playtime}>
@@ -452,6 +552,9 @@ export default function App() {
             onFav={toggleFav}
             onRefresh={refresh}
             onPlay={play}
+            hidden={hidden}
+            saved={saved}
+            onMenu={openMenu}
             game={game}
             ensure={ensureServer}
           />
@@ -468,7 +571,7 @@ export default function App() {
               if (!key) return;
               const s = servers.current.get(key);
               // Ohne Passwort direkt starten, sonst erst die Details mit Passwortfeld
-              if (s && !s.password) play(s, null);
+              if (s && (!s.password || saved.has(key))) play(s, null);
               else openServer(key);
             }}
           />
@@ -483,11 +586,13 @@ export default function App() {
             onSelect={setSelected}
             onFav={toggleFav}
             onPlay={play}
+            saved={saved}
+            onMenu={openMenu}
             game={game}
             ensure={ensureServer}
           />
         ) : tab === "mods" ? (
-          <ModsPage steamOk={steamOk} />
+          <ModsPage steamOk={steamOk} mine={mine} say={say} />
         ) : (
           <SettingsPage data={data} status={status} onSaved={async () => setData(await api.data())} say={say} onUpdate={setUpd} />
         )}
@@ -500,9 +605,8 @@ export default function App() {
             fav={favorites.has(sel.key)}
             onFav={() => toggleFav(sel.key)}
             onClose={() => setSelected(null)}
-            onPlay={play}
-            busy={progress !== null || starting}
-            playing={game?.phase === "playing" && gameKey === sel.key}
+            play={playProps(sel)}
+            copy={copy}
             say={say}
           />
         ) : null}
@@ -511,6 +615,23 @@ export default function App() {
       </PlaytimeCtx.Provider>
       </FriendsCtx.Provider>
 
+      {join && !progress && !startHere ? (
+        <JoinDialog
+          key={join}
+          k={join}
+          s={joinServer}
+          listed={listed.get(join)}
+          steamOk={steamOk}
+          ensure={ensureServer}
+          onDetails={() => {
+            openServer(join);
+            closeJoin();
+          }}
+          onClose={closeJoin}
+          {...playProps(joinServer ?? ({ key: join, name: join } as Server))}
+        />
+      ) : null}
+      {menu ? <ContextMenu at={menu} title={shownName(menu.s.name, listed.get(menu.s.key))} items={menuItems(menu.s)} onClose={closeMenu} /> : null}
       {progress || startHere ? (
         <LaunchOverlay
           p={progress ?? { stage: "launch", done: 0, total: 0, bytes: 0, bytesTotal: 0, current: null }}
@@ -531,6 +652,7 @@ export default function App() {
       ) : null}
       {toast ? <div className={`toast ${toast.bad ? "bad" : ""}`}>{toast.text}</div> : null}
     </div>
+    </InstalledCtx.Provider>
   );
 }
 
@@ -562,7 +684,11 @@ type BrowserProps = {
   onSelect: (k: string | null) => void;
   onFav: (k: string) => void;
   onRefresh: () => void;
-  onPlay: (s: Server, pw: string | null) => void;
+  onPlay: PlayFn;
+  hidden: Set<string>;
+  /** Server mit gemerktem Passwort */
+  saved: Set<string>;
+  onMenu: OpenMenu;
   game: Game | null;
   ensure: (k: string) => void;
 };
@@ -612,11 +738,18 @@ function Browser(p: BrowserProps) {
       }
       return n;
     });
-  const filtered = q !== "" || map !== null || maxPing !== null || chips.size !== DEFAULT_CHIPS.length || !DEFAULT_CHIPS.every((c) => chips.has(c));
+  const [mods, setMods] = useState<ModPick>(new Map());
+  const [modsOpen, setModsOpen] = useState(false);
+  const own = useContext(InstalledCtx);
+  const favs = p.scope === "favorites";
+  const onlyHidden = !favs && chips.has("hidden") && p.hidden.size > 0;
+  const onlyExp = chips.has("exp") && own.exp;
+  const filtered = q !== "" || map !== null || maxPing !== null || mods.size > 0 || chips.size !== DEFAULT_CHIPS.length || !DEFAULT_CHIPS.every((c) => chips.has(c));
   const reset = () => {
     setQ("");
     setMap(null);
     setMaxPing(null);
+    setMods(new Map());
     setChips(new Set(DEFAULT_CHIPS));
   };
 
@@ -663,24 +796,26 @@ function Browser(p: BrowserProps) {
     return out;
   }, [all, p.trust, sort, p.listed]);
 
-  const rows = useMemo(() => {
+  const base = useMemo(() => {
     const t0 = performance.now();
     const needle = q.trim().toLowerCase();
     const out = sorted.filter((s) => {
       const l = p.listed.get(s.key);
-      if (p.scope === "favorites" && !p.favorites.has(s.key)) return false;
+      if (favs && !p.favorites.has(s.key)) return false;
+      if (!favs && p.hidden.has(s.key) !== onlyHidden) return false;
+      // Experimental ist ein eigenes Spiel und steht nicht zwischen den anderen
+      if (favs ? onlyExp && !s.exp : s.exp !== onlyExp) return false;
       if (map && s.map !== map) return false;
       if (maxPing !== null && (!s.ping || s.ping > maxPing)) return false;
       if (chips.has("listed") && !l) return false;
       if (chips.has("played") && !p.played.has(s.key)) return false;
       if (chips.has("1pp") && !s.kw.firstPerson) return false;
       if (chips.has("3pp") && s.kw.firstPerson) return false;
-      // DayZ setzt das Steam-Tag "external", sobald der Server Mods lädt
-      if (chips.has("modded") && !s.kw.external) return false;
-      if (chips.has("vanilla") && s.kw.external) return false;
+      if (chips.has("modded") && !s.kw.modded) return false;
+      if (chips.has("vanilla") && s.kw.modded) return false;
       if (chips.has("free") && s.players >= s.maxPlayers) return false;
       if (chips.has("nopw") && s.password) return false;
-      if (chips.has("empty") && p.scope === "servers" && s.players === 0 && !l && !p.favorites.has(s.key)) return false;
+      if (chips.has("empty") && !favs && !onlyHidden && s.players === 0 && !l && !p.favorites.has(s.key)) return false;
       if (needle && !searchText(s, l).includes(needle)) return false;
       return true;
     });
@@ -688,7 +823,18 @@ function Browser(p: BrowserProps) {
     if (ms > 16) invoke("perf_mark", { msg: `slow filter ${ms.toFixed(1)} ms (${all.length} → ${out.length})` });
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sorted, q, map, maxPing, chips, p.listed, p.favorites, p.played, p.scope]);
+  }, [sorted, q, map, maxPing, chips, p.listed, p.favorites, p.played, p.hidden, favs, onlyHidden, onlyExp]);
+
+  // Die Modlisten holt der Launcher erst, wenn jemand danach filtert. Gefälschte
+  // Einträge (oft Zehntausende Kopien echter Server) zählen auch hier nicht.
+  const askMods = modsOpen || mods.size > 0;
+  const honest = useMemo(() => (askMods ? base.filter((s) => counts(p.trust, s.key)) : []), [askMods, base, p.trust]);
+  const index = useModIndex(askMods && !p.probing, honest);
+  const rows = useMemo(
+    () => (mods.size ? base.filter((s) => modsMatch(s, mods)) : base),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [base, mods, index.rev],
+  );
 
   // Angezeigte Anzahl wie oben ohne die unglaubwürdigen; findet eine Suche nur solche, zählen sie
   const shownCount = useMemo(() => rows.reduce((n, s) => n + Number(counts(p.trust, s.key)), 0) || rows.length, [rows, p.trust]);
@@ -722,14 +868,14 @@ function Browser(p: BrowserProps) {
   // Top 3 nach Votes der letzten 30 Tage, nur Server, die gerade erreichbar sind
   const top = useMemo(() => {
     return [...p.listed.values()]
-      .filter((l) => l.votes30 > 0 && l.ip && l.queryPort && p.servers.has(`${l.ip}:${l.queryPort}`))
+      .filter((l) => l.votes30 > 0 && l.ip && l.queryPort && p.servers.has(`${l.ip}:${l.queryPort}`) && !p.hidden.has(`${l.ip}:${l.queryPort}`))
       .sort((a, b) => b.votes30 - a.votes30)
       .slice(0, 3);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.listed, p.rev]);
+  }, [p.listed, p.rev, p.hidden]);
 
-  const isFav = p.scope === "favorites";
-  const showTop = !isFav && top.length > 0 && !q && !map;
+  const isFav = favs;
+  const showTop = !isFav && top.length > 0 && !q && !map && !mods.size && !onlyHidden && !onlyExp;
 
   return (
     <section className="page">
@@ -814,7 +960,19 @@ function Browser(p: BrowserProps) {
             <option value="name">{t("Name")}</option>
           </select>
         </label>
+        <ModFilter servers={honest} pick={mods} onPick={setMods} open={modsOpen} onOpen={setModsOpen} index={index} />
         <span className="sep" />
+        <ModChips pick={mods} onPick={setMods} />
+        {own.exp ? (
+          <button className="chip" aria-pressed={onlyExp} onClick={() => toggle("exp")}>
+            Experimental
+          </button>
+        ) : null}
+        {!isFav && p.hidden.size ? (
+          <button className="chip" aria-pressed={onlyHidden} onClick={() => toggle("hidden")}>
+            {t("Ausgeblendete ({n})", { n: p.hidden.size })}
+          </button>
+        ) : null}
         {chipList().filter(([k]) => !(isFav && k === "empty")).map(([k, l]) => (
           <button key={k} className="chip" aria-pressed={chips.has(k)} onClick={() => toggle(k)}>
             {l}
@@ -844,7 +1002,7 @@ function Browser(p: BrowserProps) {
 
       <VirtualRows
         rows={listRows}
-        resetKey={`${q}|${map}|${maxPing}|${[...chips].join()}|${sort}`}
+        resetKey={`${q}|${map}|${maxPing}|${[...chips].join()}|${sort}|${[...mods].join()}`}
         head={
           showTop ? (
             <div className="podium">
@@ -888,7 +1046,8 @@ function Browser(p: BrowserProps) {
             selected={p.selected === s.key}
             onSelect={() => p.onSelect(s.key)}
             onFav={() => p.onFav(s.key)}
-            onPlay={() => (s.password ? p.onSelect(s.key) : p.onPlay(s, null))}
+            onPlay={() => (s.password && !p.saved.has(s.key) ? p.onSelect(s.key) : p.onPlay(s, null))}
+            onMenu={(e) => p.onMenu(e, s)}
             here={p.game?.server?.key === s.key ? p.game : null}
             busy={isStarting(p.game)}
           />
@@ -933,37 +1092,18 @@ function Detail(p: {
   fav: boolean;
   onFav: () => void;
   onClose: () => void;
-  onPlay: (s: Server, pw: string | null) => void;
-  busy: boolean;
-  playing: boolean;
+  play: PlayProps;
+  copy: (text: string, done: string) => void;
   say: (t: string, bad?: boolean) => void;
 }) {
   const { s, listed } = p;
-  const [d, setD] = useState<Details | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [pw, setPw] = useState("");
-
-  useEffect(() => {
-    let off = false;
-    setD(null);
-    setErr(null);
-    api
-      .details(s.key)
-      .then((r) => !off && setD(r))
-      .catch((e) => !off && setErr(errText(e)));
-    return () => {
-      off = true;
-    };
-  }, [s.key]);
+  const { d, err } = useDetails(s.key);
 
   const dubious = useDubious(s);
   const missing = d ? d.mods.filter((m) => !m.installed) : [];
   const rule = (k: string) => d?.rules.find(([n]) => n === k)?.[1];
   const img = MAP_IMAGES[s.map];
-  const full = s.players >= s.maxPlayers && s.maxPlayers > 0;
-
-  let cta = full ? t("Warteschlange") : t("Spielen");
-  if (missing.length) cta = missing.length === 1 ? t("{n} Mod laden und spielen", { n: 1 }) : t("{n} Mods laden und spielen", { n: missing.length });
+  const version = longVersion(s.version) ?? (rule("requiredVersion") ? gameVersion(rule("requiredVersion")!) : null);
 
   return (
     <aside className="detail">
@@ -994,14 +1134,15 @@ function Detail(p: {
           <code>
             {s.ip}:{s.gamePort}
           </code>
+          <button className="link" onClick={() => p.copy(`${s.ip}:${s.gamePort}`, t("IP kopiert"))}>
+            {t("IP kopieren")}
+          </button>
           <button
             className="link"
-            onClick={() => {
-              navigator.clipboard.writeText(`${s.ip}:${s.gamePort}`);
-              p.say(t("IP kopiert"));
-            }}
+            title={t("Zum Teilen in Discord: Ein Klick öffnet den Launcher mit diesem Server.")}
+            onClick={() => p.copy(joinLink(s.key), t("Link kopiert"))}
           >
-            {t("IP kopieren")}
+            {t("Beitritts-Link kopieren")}
           </button>
           <button className="link" onClick={p.onFav}>
             {p.fav ? `★ ${t("Favorit")}` : `☆ ${t("Favorit")}`}
@@ -1019,7 +1160,7 @@ function Detail(p: {
             <div className="num-l">{s.kw.queue ? t("+{n} in der Warteschlange", { n: s.kw.queue }) : t("Spieler")}</div>
           </div>
           <div className="stat">
-            <Ping ms={s.ping} />
+            <Ping ms={s.ping} query={s.queryPing} />
             <div className="num-l" style={{ textAlign: "right" }}>
               Ping
             </div>
@@ -1051,44 +1192,18 @@ function Detail(p: {
           ) : null}
           <dt>BattlEye</dt>
           <dd>{s.kw.battleye ? t("Ja") : t("Nein")}</dd>
-          {rule("requiredVersion") ? (
+          {version ? (
             <>
               <dt>{t("Version")}</dt>
-              <dd>{gameVersion(rule("requiredVersion")!)}</dd>
+              <dd>
+                {version}
+                {s.exp ? " Experimental" : ""}
+              </dd>
             </>
           ) : null}
         </dl>
 
-        <div className="play">
-          {s.password ? (
-            <input
-              className="input"
-              type="password"
-              placeholder={t("Server-Passwort")}
-              value={pw}
-              onChange={(e) => setPw(e.target.value)}
-            />
-          ) : null}
-          <button
-            className="btn btn-red btn-lg"
-            disabled={p.busy || p.playing || (s.password && !pw) || !!err}
-            onClick={() => p.onPlay(s, s.password ? pw : null)}
-          >
-            {p.playing ? t("Du spielst gerade hier") : cta}
-          </button>
-          <div className="play-note">
-            {d
-              ? missing.length
-                ? t("{size} Download über Steam, danach startet DayZ direkt auf dem Server.", { size: bytes(d.missingBytes) })
-                : d.mods.length
-                  ? t("Alle Mods sind da. Ein Klick und du bist drin.")
-                  : t("Vanilla Server, keine Mods nötig.")
-              : err
-                ? null
-                : t("Mods werden geprüft …")}
-          </div>
-          {err ? <div className="err">{err}</div> : null}
-        </div>
+        <PlayBox {...p.play} s={s} d={d} err={err} />
 
         {listed ? (
           <>
@@ -1146,6 +1261,7 @@ function Detail(p: {
                 onClick={() => api.openWorkshop(m.workshopId).catch((e) => p.say(errText(e), true))}
               >
                 <i className={`dot ${m.installed ? "" : m.subscribed ? "wait" : "off"}`} />
+                <ModThumb src={m.preview} name={m.title ?? m.name} />
                 <b>{m.title ?? m.name}</b>
                 <span>{m.installed ? t("installiert") : m.needsUpdate ? t("Update") : bytes(m.size)}</span>
               </button>

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DZServerList Launcher",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "identifier": "com.dzserverlist.launcher",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -42,6 +42,11 @@
     "createUpdaterArtifacts": true
   },
   "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["dzserverlist"]
+      }
+    },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBMEM0MDgwMjk5QzA3QkUKUldTK0I1d3BnRUFNR25SdjIxYnZoWHdNOUFpNnVhZjN1YldhdGRrQ2dicGNPRjl6Q3FuNCtJTGcK",
       "endpoints": [

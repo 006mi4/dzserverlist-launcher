@@ -28,7 +28,7 @@ mod win {
         fn AllowSetForegroundWindow(pid: u32) -> i32;
     }
 
-    fn name(s: &str) -> Vec<u16> {
+    pub fn name(s: &str) -> Vec<u16> {
         // Die Entwicklerversion stört den installierten Launcher nicht
         let dev = if cfg!(debug_assertions) { "-dev" } else { "" };
         OsStr::new(&format!("Local\\DZServerListLauncher{dev}-{s}")).encode_wide().chain(std::iter::once(0)).collect()
@@ -72,17 +72,24 @@ mod win {
 }
 
 #[cfg(windows)]
+pub use win::name as object_name;
+#[cfg(windows)]
 use win::{Event, Mutex};
 
 /// Läuft schon ein Fenster, kommt es nach vorn, und ein zweiter Start ist unnötig.
-/// Beendet es sich gerade, geht der neue Start weiter.
+/// Beendet es sich gerade, geht der neue Start weiter. `join`: Server aus einem
+/// Beitritts-Link, den das laufende Fenster übernimmt (link.rs).
 #[cfg(windows)]
-pub fn show_running() -> bool {
+pub fn show_running(join: Option<&str>) -> bool {
     let ui = Mutex::new("window");
     if !ui.lock(0) {
         win::allow_foreground(u32::MAX);
+        let post = join.map(crate::link::Post::new);
         Event::new("show").set();
         if !ui.lock(1500) {
+            if let Some(p) = post {
+                p.wait_collected();
+            }
             return true;
         }
     }
@@ -147,7 +154,7 @@ pub fn on_quit_background(f: impl FnOnce() + Send + 'static) {
 }
 
 #[cfg(not(windows))]
-pub fn show_running() -> bool {
+pub fn show_running(_: Option<&str>) -> bool {
     false
 }
 #[cfg(not(windows))]
@@ -179,8 +186,10 @@ pub fn has_host() -> bool {
 /// danach weiterlaufen, ohne dass Steam "spielt DayZ" zeigt. Beim Schließen wird
 /// so kein Prozess gestartet. Den Hintergrundteil erst dann unter dem Explorer
 /// als Elternprozess zu starten (0.8.0) hielt Bitdefender für Schadsoftware.
-pub fn host_window() -> Option<bool> {
-    let mut child = std::process::Command::new(std::env::current_exe().ok()?).arg("--window").spawn().ok()?;
+pub fn host_window(join: Option<&str>) -> Option<bool> {
+    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+    cmd.arg("--window").args(join.map(crate::link::url));
+    let mut child = cmd.spawn().ok()?;
     #[cfg(windows)]
     win::allow_foreground(child.id());
     let code = child.wait().ok()?.code();
@@ -188,7 +197,8 @@ pub fn host_window() -> Option<bool> {
 }
 
 /// Aus dem Hintergrund wieder öffnen: ein ganz normaler neuer Start. Das neue
-/// Fenster löst diesen Prozess dann ab (claim_window).
-pub fn reopen() -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?).spawn().map(|_| ())
+/// Fenster löst diesen Prozess dann ab (claim_window). Mit `join` zeigt es
+/// gleich diesen Server zum Beitreten.
+pub fn reopen(join: Option<&str>) -> std::io::Result<()> {
+    std::process::Command::new(std::env::current_exe()?).args(join.map(crate::link::url)).spawn().map(|_| ())
 }

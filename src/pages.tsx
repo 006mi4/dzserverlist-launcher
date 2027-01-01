@@ -2,59 +2,8 @@ import { UpdateRow } from "./update";
 import type { UpdateInfo } from "./api";
 import { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, bytes, fmt, type Data, type InstalledMod, type LaunchOptions, type Settings, type Status } from "./api";
+import { api, type Data, type LaunchOptions, type Settings, type Status } from "./api";
 import { errText, lang, LANGS, setLang, t, tNodes, type Lang } from "./i18n";
-
-export function ModsPage({ steamOk }: { steamOk: boolean }) {
-  const [mods, setMods] = useState<InstalledMod[] | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    if (!steamOk) return;
-    api.installedMods().then(setMods).catch((e) => setErr(errText(e)));
-  }, [steamOk]);
-  const total = (mods ?? []).reduce((a, m) => a + m.size, 0);
-  return (
-    <section className="page scroll">
-      <h1 className="h1">{t("Mods")}</h1>
-      <p className="live">
-        {mods ? (
-          mods.length === 1 ? (
-            tNodes("{n} abonnierter Workshop-Mod, {size}", { n: <strong>{fmt(1)}</strong>, size: <strong>{bytes(total)}</strong> })
-          ) : (
-            tNodes("{n} abonnierte Workshop-Mods, zusammen {size}", {
-              n: <strong>{fmt(mods.length)}</strong>,
-              size: <strong>{bytes(total)}</strong>,
-            })
-          )
-        ) : steamOk ? (
-          t("Frage Steam nach deinen Mods …")
-        ) : (
-          t("Steam ist nicht verbunden.")
-        )}
-      </p>
-      {err ? <p className="err">{err}</p> : null}
-      <div className="table">
-        {(mods ?? []).map((m) => (
-          <div className="trow trow-mod" key={m.workshopId}>
-            <b>{m.title ?? m.workshopId}</b>
-            <span className="muted">{m.workshopId}</span>
-            <span className="muted">{bytes(m.size)}</span>
-            <span className={m.needsUpdate ? "lock" : m.installed ? "" : "muted"}>
-              {m.needsUpdate ? t("Update ausstehend") : m.installed ? t("installiert") : t("nicht geladen")}
-            </span>
-            <button
-              className="btn btn-sm btn-ghost"
-              title={t("Workshop-Seite im Steam-Client öffnen")}
-              onClick={() => api.openWorkshop(m.workshopId).catch((e) => setErr(errText(e)))}
-            >
-              Workshop ↗
-            </button>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
 
 /** Schalter für die Startparameter; Texte erst beim Rendern übersetzen. */
 const flags = (): { key: keyof LaunchOptions; title: string; flag: string; text: string }[] => [
@@ -309,6 +258,18 @@ export function SettingsPage(p: {
             </dd>
             <dt>DayZ</dt>
             <dd>{p.status?.dayzDir ?? t("nicht gefunden")}</dd>
+            {p.status?.gameVersion ? (
+              <>
+                <dt>{t("DayZ-Version")}</dt>
+                <dd>{p.status.gameVersion}</dd>
+              </>
+            ) : null}
+            {p.status?.exp ? (
+              <>
+                <dt>DayZ Experimental</dt>
+                <dd>{p.status.expVersion ?? t("installiert")}</dd>
+              </>
+            ) : null}
             <dt>Launcher</dt>
             <dd>{t("Version {version}", { version: p.status?.version ?? "?" })}</dd>
           </dl>

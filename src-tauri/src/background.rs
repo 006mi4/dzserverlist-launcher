@@ -15,7 +15,7 @@ use tauri::{AppHandle, Manager, Wry};
 use crate::game::{self, Addr, ServerRef};
 use crate::playtime::{steam_account, Ledger};
 use crate::store::{Store, TrayText};
-use crate::{instance, App, Known};
+use crate::{instance, slots, App, Known};
 
 const TRAY: &str = "main";
 
@@ -137,7 +137,7 @@ pub fn run(ctx: tauri::Context<Wry>) {
         .setup(|app| {
             let h = app.handle().clone();
             let dir = app.path().app_data_dir()?;
-            let store = Store::load(dir.clone());
+            let store = Arc::new(Store::load(dir.clone()));
             let ledger = Arc::new(Ledger::load(&dir));
             let text = store.data.lock().map(|d| d.tray.clone()).unwrap_or_default();
             build_tray(&h, &text, open_from_background, |app| {
@@ -151,6 +151,7 @@ pub fn run(ctx: tauri::Context<Wry>) {
                 leave(&h2)
             });
             let docs = app.path().document_dir().ok();
+            tauri::async_runtime::spawn(watch_slots(app.config().identifier.clone(), store.clone()));
             std::thread::spawn(move || watch(h, dir, docs, store, ledger));
             Ok(())
         })
@@ -166,10 +167,21 @@ pub fn run(ctx: tauri::Context<Wry>) {
 
 /// Das neue Fenster löst uns ab (instance::claim_window) und beendet uns dabei.
 fn open_from_background(_: &AppHandle) {
-    let _ = instance::reopen();
+    let _ = instance::reopen(None);
 }
 
-fn watch(app: AppHandle, dir: PathBuf, docs: Option<PathBuf>, store: Store, ledger: Arc<Ledger>) {
+/// "Platz frei" auch ohne Fenster melden; ein Klick öffnet es mit dem Server.
+async fn watch_slots(identifier: String, store: Arc<Store>) {
+    slots::run(&store, |w, s| {
+        let text = store.data.lock().map(|d| d.tray.clone()).unwrap_or_default();
+        slots::toast(&identifier, &text, &w.name, &s, move || {
+            let _ = instance::reopen(Some(&w.key));
+        });
+    })
+    .await;
+}
+
+fn watch(app: AppHandle, dir: PathBuf, docs: Option<PathBuf>, store: Arc<Store>, ledger: Arc<Ledger>) {
     let (custom, dayz_dir) = match store.data.lock() {
         Ok(d) => (d.settings.custom_params.clone(), PathBuf::from(d.settings.dayz_dir.trim())),
         Err(_) => return,

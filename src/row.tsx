@@ -4,6 +4,7 @@ import { FriendStack } from "./friends";
 import { isStarting } from "./game";
 import { t } from "./i18n";
 import { perspective, Ping, Players, Thumb, useDubious } from "./parts";
+import { useVersionGap } from "./join";
 
 const ROW_H = 70;
 const ROW_GAP = 6;
@@ -80,15 +81,18 @@ export function ServerRow(p: {
   extra?: React.ReactNode;
   /** Antwortet nicht: "off", oder wird noch gefragt: "wait" */
   down?: "off" | "wait";
+  onMenu?: (e: React.MouseEvent) => void;
 }) {
   const { s, listed } = p;
   const full = s.players >= s.maxPlayers && s.maxPlayers > 0;
   const dubious = useDubious(s);
+  const gap = useVersionGap(s);
   return (
     <div
       className={`row ${listed ? "listed" : ""} ${p.ad ? "row-ad" : ""} ${p.extra ? "row-extra" : ""} ${p.down ? "row-down" : ""}`}
       aria-selected={p.selected}
       onClick={p.onSelect}
+      onContextMenu={p.onMenu}
     >
       <button
         className={`star ${p.fav ? "on" : ""}`}
@@ -121,6 +125,8 @@ export function ServerRow(p: {
             </span>
           ) : null}
           <span className="on">{s.map}</span>
+          {s.exp ? <span className="tag-exp">Experimental</span> : null}
+          {gap && !p.down ? <span className="lock">{t("Version {version}", { version: gap.server })}</span> : null}
           {p.down ? null : <span>{perspective(s)}</span>}
           {s.kw.gameTime ? <span>{t("{time} Uhr", { time: s.kw.gameTime })}</span> : null}
           {s.password ? <span className="lock">{t("Passwort")}</span> : null}
@@ -133,18 +139,20 @@ export function ServerRow(p: {
       ) : (
         <>
           <Players s={s} />
-          <Ping ms={s.ping} />
+          <Ping ms={s.ping} query={s.queryPing} />
         </>
       )}
       <button
-        className={`btn btn-sm ${full || p.here ? "btn-ghost" : "btn-red"}`}
+        className={`btn btn-sm r-play ${full || p.here ? "btn-ghost" : "btn-red"}`}
+        title={full && !p.here ? t("Warteschlange") : t("Spielen")}
         disabled={p.busy || p.here !== null || p.down !== undefined}
         onClick={(e) => {
           e.stopPropagation();
           p.onPlay();
         }}
       >
-        {p.here ? (isStarting(p.here) ? t("Startet …") : t("Du spielst")) : full ? t("Warteschlange") : t("Spielen")}
+        <span>{p.here ? (isStarting(p.here) ? t("Startet …") : t("Du spielst")) : full ? t("Warteschlange") : t("Spielen")}</span>
+        <i aria-hidden>▶</i>
       </button>
     </div>
   );

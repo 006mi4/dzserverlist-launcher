@@ -10,9 +10,14 @@ A free, open source DayZ launcher for Windows, built with Rust, Tauri 2 and Reac
 
 - Full DayZ server list from your running Steam client, no API key needed.
 - Servers from dzserverlist.com with banner, votes, description, Discord and player history.
-- Search, sorting and filters (1PP, 3PP, free slots, no password and more). Favorites are always on top.
+- Search, sorting and filters (1PP, 3PP, free slots, no password and more), also by mod. Favorites are always on top, and you can hide servers.
+- Join links: `dzserverlist.com/join/IP:QueryPort` opens the launcher on that server. Nothing starts before you click.
 - Server details: players, queue, ping, in-game time, version and the complete mod list with download sizes.
 - One click to play: subscribes to missing mods on Steam, downloads them and starts DayZ through BattlEye on the server.
+- Finds damaged mods and loads them again, and removes mods you no longer need.
+- Tells you when a full server has a free slot.
+- Warns you when a server runs another DayZ version, and supports DayZ Experimental.
+- Remembers server passwords if you want, in the Windows Credential Manager.
 - History with your last visit, and playtime per server, counted to the second.
 - Keeps counting playtime from the tray after you close the window. You can turn this off in the settings.
 - Ten languages.
@@ -59,6 +64,10 @@ Official installers and updates are signed. The launcher only installs an update
 - `src-tauri/src/steam.rs`: Steamworks thread (server list, ping, rules, workshop).
 - `src-tauri/src/a2s.rs`, `dayz_rules.rs`: server queries and the DayZ mod list inside them.
 - `src-tauri/src/dayz.rs`: finds DayZ, links mods, start parameters.
+- `src-tauri/src/mods.rs`: mod lists of the servers, mod sizes, finding and repairing damaged mods.
+- `src-tauri/src/link.rs`: join links.
+- `src-tauri/src/icmp.rs`: real ping for servers whose queries are answered by a proxy.
+- `src-tauri/src/slots.rs`, `passwords.rs`: free slot alert, saved passwords.
 - `src-tauri/src/game.rs`: detects from the DayZ process and log whether and where you play.
 - `src-tauri/src/playtime.rs`: playtime.
 - `src-tauri/src/instance.rs`, `background.rs`: main process, window and tray.

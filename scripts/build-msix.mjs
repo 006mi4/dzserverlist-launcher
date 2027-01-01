@@ -83,8 +83,9 @@ const manifest = `<?xml version="1.0" encoding="utf-8"?>
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap rescap">
+  IgnorableNamespaces="uap uap3 rescap">
   <Identity Name="${xml(name)}" Publisher="${xml(publisher)}" Version="${msixVersion}" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>DZServerList Launcher</DisplayName>
@@ -106,6 +107,13 @@ const manifest = `<?xml version="1.0" encoding="utf-8"?>
         BackgroundColor="transparent"
         Square150x150Logo="Assets\\Square150x150Logo.png"
         Square44x44Logo="Assets\\Square44x44Logo.png" />
+      <Extensions>
+        <uap3:Extension Category="windows.protocol">
+          <uap3:Protocol Name="dzserverlist" Parameters="&quot;%1&quot;">
+            <uap:DisplayName>DZServerList Launcher</uap:DisplayName>
+          </uap3:Protocol>
+        </uap3:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities>

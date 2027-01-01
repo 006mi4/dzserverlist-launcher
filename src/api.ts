@@ -11,7 +11,10 @@ export type Keywords = {
   nightAccel: number | null;
   shard: string | null;
   privateHive: boolean | null;
+  /** kein offizieller Server */
   external: boolean;
+  /** lädt Mods */
+  modded: boolean;
 };
 
 export type Server = {
@@ -27,8 +30,13 @@ export type Server = {
   /** Bots laut Server, in players enthalten; null = noch unbekannt (alter Zwischenspeicher) */
   bots: number | null;
   ping: number;
+  /** Antwortzeit der Abfrage, wenn ein Zwischenspeicher sie beantwortet hat und `ping` der Weg bis zur IP ist */
+  queryPing: number | null;
   password: boolean;
+  /** 130164484 für 1.30.164484, 0 = unbekannt */
   version: number;
+  /** Server für DayZ Experimental */
+  exp: boolean;
   kw: Keywords;
 };
 
@@ -39,12 +47,23 @@ export type SteamStatus = {
   dayzDir: string | null;
 };
 
-export type Status = { steam: SteamStatus; dayzDir: string | null; version: string };
+export type Status = {
+  steam: SteamStatus;
+  dayzDir: string | null;
+  version: string;
+  /** Installierte DayZ-Version, z. B. "1.30.164484" */
+  gameVersion: string | null;
+  /** DayZ Experimental installiert? */
+  exp: boolean;
+  expVersion: string | null;
+};
 
 export type ModInfo = {
   workshopId: string;
   name: string;
   title: string | null;
+  /** Vorschaubild aus dem Workshop, 128 px */
+  preview: string | null;
   size: number | null;
   installed: boolean;
   subscribed: boolean;
@@ -135,7 +154,21 @@ export type SlSync = {
 };
 
 export type HistoryEntry = { key: string; name: string; map: string; at: number };
-export type Data = { settings: Settings; favorites: string[]; history: HistoryEntry[] };
+/** Voller Server, auf dessen freien Platz der Spieler wartet */
+export type Watch = { key: string; name: string; at: number };
+export type Data = {
+  settings: Settings;
+  favorites: string[];
+  history: HistoryEntry[];
+  hidden: string[];
+  /** Server mit gemerktem Passwort; das Passwort selbst bleibt im Rust-Teil */
+  passwords: string[];
+  watch: Watch[];
+};
+export type SlotFree = { key: string; name: string; players: number; maxPlayers: number };
+/** Mods einmal, je Server nur deren Nummern in `mods` (mods.rs) */
+export type ModIndex = { mods: { id: string; name: string }[]; servers: Record<string, number[]> };
+export type RepairProgress = { id: string; bytes: number; total: number };
 
 /** Spielzeit auf einem Server (playtime.rs), Sekunden */
 export type ServerTime = {
@@ -195,9 +228,12 @@ export type Game = {
 export type InstalledMod = {
   workshopId: string;
   title: string | null;
+  preview: string | null;
   size: number;
   installed: boolean;
   needsUpdate: boolean;
+  /** Dateien fehlen oder sind abgeschnitten */
+  damaged: boolean;
   folder: string | null;
 };
 
@@ -210,26 +246,40 @@ export const api = {
   /** Einträge auf der Spielerliste je Server; wer nicht antwortet, fehlt */
   playerLists: (keys: string[]) => invoke<Record<string, number>>("player_lists", { keys }),
   details: (key: string) => invoke<Details>("server_details", { key }),
-  play: (s: Server, password: string | null) =>
+  /** Ohne Passwort nimmt der Rust-Teil das gemerkte, falls es eines gibt */
+  play: (s: Server, password: string | null, remember: boolean) =>
     invoke<void>("play", {
       key: s.key,
       name: s.name,
       map: s.map,
       gamePort: s.gamePort,
       password,
+      remember,
     }),
+  forgetPassword: (key: string) => invoke<void>("forget_password", { key }),
   cancelPlay: () => invoke<void>("cancel_play"),
   gameState: () => invoke<Game>("game_state"),
   listed: () => invoke<Listed[]>("listed"),
   playerHistory: (id: string, range: HistoryRange) => invoke<PlayerHistory>("player_history", { id, range }),
   playtime: () => invoke<Playtime>("playtime_summary"),
-  setTrayText: (open: string, quit: string) => invoke<void>("set_tray_text", { text: { open, quit } }),
+  setTrayText: (text: { open: string; quit: string; slotTitle: string; slotHint: string }) => invoke<void>("set_tray_text", { text }),
   data: () => invoke<Data>("get_data"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   /** prüft den Ordner (auch Unterordner oder die exe) und trägt ihn ein */
   setDayzDir: (path: string) => invoke<string>("set_dayz_dir", { path }),
   detectDayzDir: () => invoke<string | null>("detect_dayz_dir"),
   toggleFavorite: (key: string) => invoke<boolean>("toggle_favorite", { key }),
+  toggleHidden: (key: string) => invoke<boolean>("toggle_hidden", { key }),
+  /** Bescheid sagen, sobald auf dem Server ein Platz frei ist, oder nicht mehr */
+  watchSlot: (key: string, name: string, on: boolean) => invoke<void>("watch_slot", { key, name, on }),
+  /** Server aus einem Beitritts-Link, höchstens einmal */
+  takeJoin: () => invoke<string | null>("take_join"),
+  /** Modlisten der Server; wer nie geantwortet hat, fehlt */
+  modIndex: (keys: string[]) => invoke<ModIndex>("mod_index", { keys }),
+  repairMod: (id: string) => invoke<void>("repair_mod", { id }),
+  /** Zurück kommen die Mods, die Steam wirklich abbestellt hat */
+  removeMods: (ids: string[]) => invoke<string[]>("remove_mods", { ids }),
+  steamVerify: () => invoke<void>("steam_verify"),
   installedMods: () => invoke<InstalledMod[]>("installed_mods"),
   friends: () => invoke<Friend[]>("friends"),
   /** 64 × 64 Avatare als data-URL, nur die, die Steam schon geladen hat */
@@ -290,7 +340,19 @@ export function onPlaytime(cb: (p: Playtime) => void): Promise<UnlistenFn> {
   return listen<Playtime>("playtime:changed", (e) => cb(e.payload));
 }
 
+export function onJoin(cb: () => void): Promise<UnlistenFn> {
+  return listen("join", () => cb());
+}
+export function onSlotFree(cb: (s: SlotFree) => void): Promise<UnlistenFn> {
+  return listen<SlotFree>("slot:free", (e) => cb(e.payload));
+}
+export function onRepair(cb: (p: RepairProgress) => void): Promise<UnlistenFn> {
+  return listen<RepairProgress>("mods:repair", (e) => cb(e.payload));
+}
+
 export const SITE = "https://dzserverlist.com";
+/** Beitritts-Link zum Teilen: die Seite öffnet den Launcher mit diesem Server */
+export const joinLink = (key: string) => `${SITE}/join/${key}`;
 
 const nf = new Intl.NumberFormat(locale());
 export const fmt = (n: number) => nf.format(n);

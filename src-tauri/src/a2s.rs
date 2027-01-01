@@ -8,12 +8,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 
 use crate::dayz_rules::{parse_keywords, pretty_map};
-use crate::steam::ServerDto;
+use crate::steam::{Rules, ServerDto, EXP_APP_ID};
 
 const REQ: &[u8] = b"\xFF\xFF\xFF\xFFTSource Engine Query\0";
 /// Gesendet wird in Takten von 20 ms, höchstens 150 Anfragen pro Takt
@@ -85,6 +86,20 @@ pub struct ProbeResult {
     pub answered: usize,
     /// Adressen, die auf keine der Anfragen geantwortet haben
     pub dead: Vec<SocketAddrV4>,
+}
+
+/// Einzelne Server direkt fragen. Wer nicht antwortet, fehlt.
+pub async fn infos(addrs: Vec<SocketAddrV4>) -> Vec<ServerDto> {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let o = out.clone();
+    probe(addrs, move |b| {
+        if let Ok(mut o) = o.lock() {
+            o.extend(b);
+        }
+    })
+    .await;
+    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *o)
 }
 
 /// Fragt alle Adressen ab. `on_batch` bekommt die Antworten paketweise
@@ -175,44 +190,99 @@ pub async fn probe(addrs: Vec<SocketAddrV4>, on_batch: impl Fn(Vec<ServerDto>) +
 }
 
 const LIST_REQ: &[u8] = b"\xFF\xFF\xFF\xFFU";
+const RULES_REQ: &[u8] = b"\xFF\xFF\xFF\xFFV";
+/// Modlisten sind bis zu 5 KB groß, schneller ginge zu viel verloren.
+const RULES_PER_TICK: usize = 25;
 const LIST_TRIES: usize = 4;
 const LIST_WAIT: Duration = Duration::from_millis(700);
 
 /// Wie viele Spieler stehen auf der Spielerliste (A2S_PLAYER) der Server?
 /// Wer nicht antwortet, fehlt im Ergebnis. Gedacht für einige hundert Adressen.
 pub async fn player_lists(addrs: Vec<SocketAddrV4>) -> HashMap<SocketAddrV4, usize> {
+    ask_all(addrs, LIST_REQ, PER_TICK, |_, data| parse_list_len(data)).await
+}
+
+/// Regeln (A2S_RULES) vieler Server auf einmal, darin steckt die Modliste.
+/// Wer nicht antwortet, fehlt im Ergebnis.
+pub async fn rules(addrs: Vec<SocketAddrV4>) -> HashMap<SocketAddrV4, Rules> {
+    let mut parts = Parts::default();
+    ask_all(addrs, RULES_REQ, RULES_PER_TICK, move |from, data| parse_rules(&parts.join(from, data)?)).await
+}
+
+/// Stellt allen Adressen dieselbe Frage und sammelt, was `read` daraus liest.
+async fn ask_all<T>(
+    addrs: Vec<SocketAddrV4>,
+    req: &[u8],
+    per_tick: usize,
+    mut read: impl FnMut(SocketAddrV4, &[u8]) -> Option<T>,
+) -> HashMap<SocketAddrV4, T> {
     let mut out = HashMap::new();
     let Ok(sock) = bind() else { return out };
     // Ohne gültige Challenge (hier -1) schickt der Server erst eine.
     let mut open: HashMap<SocketAddrV4, [u8; 4]> = addrs.into_iter().map(|a| (a, [0xff; 4])).collect();
     let ask = |a: SocketAddrV4, challenge: [u8; 4]| {
-        let _ = sock.try_send_to(&[LIST_REQ, &challenge].concat(), SocketAddr::V4(a));
+        let _ = sock.try_send_to(&[req, &challenge].concat(), SocketAddr::V4(a));
     };
-    let mut buf = [0u8; 2048];
+    // DayZ schickt lange Modlisten in einem einzigen, von IP zerlegten Paket.
+    let mut buf = vec![0u8; 64 * 1024];
     for _ in 0..LIST_TRIES {
         let todo: Vec<_> = open.iter().map(|(a, c)| (*a, *c)).collect();
-        for part in todo.chunks(PER_TICK) {
+        let mut chunks = todo.chunks(per_tick).peekable();
+        // Zwischen den Paketen schon Antworten lesen, sonst läuft der Puffer voll.
+        while let Some(part) = chunks.next() {
             part.iter().for_each(|(a, c)| ask(*a, *c));
-            tokio::time::sleep(CHUNK_PAUSE).await;
-        }
-        let until = tokio::time::Instant::now() + LIST_WAIT;
-        while !open.is_empty() {
-            let Ok(got) = tokio::time::timeout_at(until, sock.recv_from(&mut buf)).await else { break };
-            // Fehler heißt unter Windows nur: Ein Port war zu. Weiter mit den übrigen.
-            let Ok((n, SocketAddr::V4(from))) = got else { continue };
-            let Some(challenge) = open.get_mut(&from) else { continue };
-            let data = &buf[..n];
-            if data.len() >= 9 && data[..5] == *b"\xFF\xFF\xFF\xFFA" {
-                challenge.copy_from_slice(&data[5..9]);
-                let c = *challenge;
-                ask(from, c);
-            } else if let Some(n) = parse_list_len(data) {
-                open.remove(&from);
-                out.insert(from, n);
+            let pause = if chunks.peek().is_some() { CHUNK_PAUSE } else { LIST_WAIT };
+            let until = tokio::time::Instant::now() + pause;
+            while !open.is_empty() {
+                let Ok(got) = tokio::time::timeout_at(until, sock.recv_from(&mut buf)).await else { break };
+                // Fehler heißt unter Windows nur: Ein Port war zu. Weiter mit den übrigen.
+                let Ok((n, SocketAddr::V4(from))) = got else { continue };
+                let Some(challenge) = open.get_mut(&from) else { continue };
+                let data = &buf[..n];
+                if data.len() >= 9 && data[..5] == *b"\xFF\xFF\xFF\xFFA" {
+                    challenge.copy_from_slice(&data[5..9]);
+                    let c = *challenge;
+                    ask(from, c);
+                } else if let Some(v) = read(from, data) {
+                    open.remove(&from);
+                    out.insert(from, v);
+                }
             }
         }
     }
     out
+}
+
+/// Setzt geteilte Antworten zusammen (Kopf: -2, Kennung, Anzahl, Nummer, Größe).
+#[derive(Default)]
+struct Parts(HashMap<(SocketAddrV4, [u8; 4]), Vec<Option<Vec<u8>>>>);
+
+impl Parts {
+    fn join(&mut self, from: SocketAddrV4, data: &[u8]) -> Option<Vec<u8>> {
+        if data.get(..4)? != b"\xFE\xFF\xFF\xFF" {
+            return Some(data.to_vec());
+        }
+        let id: [u8; 4] = data.get(4..8)?.try_into().ok()?;
+        let (total, nr) = (*data.get(8)? as usize, *data.get(9)? as usize);
+        let slots = self.0.entry((from, id)).or_insert_with(|| vec![None; total]);
+        *slots.get_mut(nr)? = Some(data.get(12..)?.to_vec());
+        if slots.iter().any(Option::is_none) {
+            return None;
+        }
+        Some(self.0.remove(&(from, id))?.into_iter().flatten().flatten().collect())
+    }
+}
+
+/// A2S_RULES-Antwort (0x45): Anzahl, dann Paare aus Name und Wert.
+fn parse_rules(data: &[u8]) -> Option<Rules> {
+    let body = data.strip_prefix(b"\xFF\xFF\xFF\xFFE")?;
+    let count = u16::from_le_bytes(body.get(..2)?.try_into().ok()?) as usize;
+    let mut words = body[2..].split(|b| *b == 0).map(<[u8]>::to_vec);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push((words.next()?, words.next()?));
+    }
+    Some(out)
 }
 
 /// Anzahl der Einträge einer A2S_PLAYER-Antwort. Lange Listen kommen geteilt,
@@ -250,6 +320,11 @@ impl<'a> R<'a> {
         self.p += 2;
         Some(u16::from_le_bytes([s[0], s[1]]))
     }
+    fn u32(&mut self) -> Option<u32> {
+        let s = self.b.get(self.p..self.p + 4)?;
+        self.p += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
     fn skip(&mut self, n: usize) -> Option<()> {
         self.b.get(self.p..self.p + n)?;
         self.p += n;
@@ -262,6 +337,18 @@ impl<'a> R<'a> {
         self.p += end + 1;
         Some(s)
     }
+}
+
+/// "1.30.164484" → 130164484, so wie Steam die Version in der Serverliste angibt.
+/// 0 heißt unbekannt.
+pub fn parse_version(v: &str) -> i32 {
+    let mut n = v.trim().split('.').map(|p| p.parse::<i32>().ok().filter(|n| *n >= 0));
+    let (Some(Some(major)), Some(Some(minor))) = (n.next(), n.next()) else { return 0 };
+    let build = n.next().flatten().unwrap_or(0);
+    if major > 20 || minor > 99 || build > 999_999 {
+        return 0;
+    }
+    major * 100_000_000 + minor * 1_000_000 + build
 }
 
 /// A2S_INFO-Antwort (0x49) lesen.
@@ -283,9 +370,10 @@ pub fn parse_info(data: &[u8], from: SocketAddrV4, ping: Duration) -> Option<Ser
     let _env = r.u8()?;
     let visibility = r.u8()?;
     let _vac = r.u8()?;
-    let _version = r.str()?;
+    let version = parse_version(&r.str()?);
     let mut game_port = from.port();
     let mut keywords = String::new();
+    let mut exp = false;
     if let Some(edf) = r.u8() {
         if edf & 0x80 != 0 {
             game_port = r.u16()?;
@@ -299,6 +387,10 @@ pub fn parse_info(data: &[u8], from: SocketAddrV4, ping: Duration) -> Option<Ser
         }
         if edf & 0x20 != 0 {
             keywords = r.str()?;
+        }
+        // Spielkennung: nur sie unterscheidet DayZ Experimental von DayZ
+        if edf & 0x01 != 0 {
+            exp = r.u32() == Some(EXP_APP_ID);
         }
     }
     let ip = from.ip().to_string();
@@ -315,7 +407,9 @@ pub fn parse_info(data: &[u8], from: SocketAddrV4, ping: Duration) -> Option<Ser
         bots: Some(bots),
         ping: ping.as_millis().clamp(1, 9999) as u32,
         password: visibility == 1,
-        version: 0,
+        query_ping: None,
+        version,
+        exp,
         kw: parse_keywords(&keywords),
     })
 }
@@ -375,6 +469,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reads_versions() {
+        assert_eq!(parse_version("1.30.164484"), 130164484);
+        assert_eq!(parse_version("1.9.4"), 109000004);
+        for bad in ["", "abc", "1", "-1.2.3", "99.1.1", "1.100.0"] {
+            assert_eq!(parse_version(bad), 0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_rules_whole_and_split() {
+        let whole = b"\xFF\xFF\xFF\xFFE\x02\0island\0enoch\0\x01\x01\0\x02\x03\0".to_vec();
+        let want: Rules = vec![(b"island".to_vec(), b"enoch".to_vec()), (vec![1, 1], vec![2, 3])];
+        assert_eq!(parse_rules(&whole), Some(want.clone()));
+        // abgeschnitten, andere Antwort, leer
+        for bad in [&whole[..20], b"\xFF\xFF\xFF\xFFD\x02\0".as_slice(), b""] {
+            assert_eq!(parse_rules(bad), None);
+        }
+        let a: SocketAddrV4 = "1.2.3.4:27016".parse().unwrap();
+        let part = |nr: u8, body: &[u8]| [b"\xFE\xFF\xFF\xFF\x07\0\0\0\x02".as_slice(), &[nr, 0xe0, 0x04], body].concat();
+        let mut p = Parts::default();
+        assert_eq!(p.join(a, &part(1, &whole[10..])), None);
+        let joined = p.join(a, &part(0, &whole[..10])).unwrap();
+        assert_eq!(parse_rules(&joined), Some(want));
+        // Nummer außerhalb der angekündigten Anzahl
+        assert_eq!(p.join(a, &part(9, b"x")), None);
+    }
+
     /// Ein Server mit Challenge, einer ohne, einer schweigt.
     #[tokio::test]
     async fn asks_for_player_lists() {
@@ -408,10 +530,17 @@ mod tests {
         d.extend_from_slice(&221100u32.to_le_bytes()[..2]);
         d.extend_from_slice(&[42, 60, 7, b'd', b'w', 1, 1]);
         d.extend_from_slice(b"1.28.161464\0");
-        d.push(0x80 | 0x20);
+        d.push(0x80 | 0x20 | 0x01);
         d.extend_from_slice(&2302u16.to_le_bytes());
         d.extend_from_slice(b"battleye,no3rd,lqs4,12:30\0");
-        let s = parse_info(&d, "1.2.3.4:27016".parse().unwrap(), Duration::from_millis(33)).unwrap();
+        let mut x = d.clone();
+        d.extend_from_slice(&221100u64.to_le_bytes());
+        x.extend_from_slice(&1024020u64.to_le_bytes());
+        let read = |d: &[u8]| parse_info(d, "1.2.3.4:27016".parse().unwrap(), Duration::from_millis(33)).unwrap();
+        assert!(read(&x).exp);
+        let s = read(&d);
+        assert!(!s.exp);
+        assert_eq!(s.version, 128161464);
         assert_eq!(s.key, "1.2.3.4:27016");
         assert_eq!(s.game_port, 2302);
         assert_eq!((s.players, s.max_players, s.bots, s.ping), (42, 60, Some(7), 33));

@@ -15,19 +15,78 @@ use crate::dayz_rules::ModRef;
 /// Sucht DayZ in allen Steam-Bibliotheken (Fallback, falls Steam selbst
 /// keinen Pfad liefert).
 pub fn find_dayz_dir() -> Option<PathBuf> {
-    let steam = steam_root()?;
-    let vdf = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")).ok()?;
-    let mut libs = vec![steam.clone()];
-    for line in vdf.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("\"path\"") {
-            let p = rest.trim().trim_matches('"').replace("\\\\", "\\");
-            libs.push(PathBuf::from(p));
-        }
-    }
-    libs.into_iter()
+    steam_libraries()
+        .into_iter()
         .map(|l| l.join("steamapps").join("common").join("DayZ"))
-        .find(|d| d.join("DayZ_x64.exe").is_file())
+        .find(|d| is_dayz_dir(d))
+}
+
+/// DayZ Experimental ist ein eigenes Spiel in Steam. Wo es liegt, steht in
+/// dessen Manifest. None: nicht installiert.
+pub fn find_exp_dir() -> Option<PathBuf> {
+    steam_libraries().into_iter().find_map(|l| exp_dir_in(&l.join("steamapps")))
+}
+
+fn exp_dir_in(steamapps: &Path) -> Option<PathBuf> {
+    let acf = fs::read_to_string(steamapps.join(format!("appmanifest_{}.acf", crate::steam::EXP_APP_ID))).ok()?;
+    let name = vdf_value(&acf, "installdir").next()?;
+    Some(steamapps.join("common").join(name)).filter(|d| is_dayz_dir(d))
+}
+
+/// Alle Werte zu `key` aus einer Steam-Textdatei (je Zeile: "key"  "wert")
+fn vdf_value<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a {
+    text.lines().filter_map(move |l| {
+        let rest = l.trim().strip_prefix('"')?.strip_prefix(key)?.strip_prefix('"')?;
+        Some(rest.trim().trim_matches('"').replace("\\\\", "\\"))
+    })
+}
+
+fn steam_libraries() -> Vec<PathBuf> {
+    let Some(steam) = steam_root() else { return Vec::new() };
+    let vdf = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")).unwrap_or_default();
+    std::iter::once(steam).chain(vdf_value(&vdf, "path").map(PathBuf::from)).collect()
+}
+
+/// Version der DayZ_x64.exe als "1.30.164484". In der Datei steht 1.30.164.484:
+/// Die Build-Nummer ist auf zwei Felder verteilt.
+pub fn game_version(dir: &Path) -> Option<String> {
+    let [a, b, c, d] = file_version(&dir.join("DayZ_x64.exe"))?;
+    Some(format!("{a}.{b}.{}", c as u32 * 1000 + d as u32))
+}
+
+#[cfg(windows)]
+fn file_version(exe: &Path) -> Option<[u16; 4]> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(file: *const u16, handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(file: *const u16, handle: u32, len: u32, data: *mut u8) -> i32;
+        fn VerQueryValueW(block: *const u8, sub: *const u16, buf: *mut *const u32, len: *mut u32) -> i32;
+    }
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let n = unsafe { GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut()) };
+    if n == 0 {
+        return None;
+    }
+    // u32, damit VS_FIXEDFILEINFO richtig ausgerichtet ist
+    let mut data = vec![0u32; n as usize / 4 + 1];
+    let root: [u16; 2] = [b'\\' as u16, 0];
+    let (mut p, mut len) = (std::ptr::null(), 0);
+    let ok = unsafe {
+        GetFileVersionInfoW(file.as_ptr(), 0, n, data.as_mut_ptr().cast()) != 0
+            && VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut p, &mut len) != 0
+    };
+    if !ok || p.is_null() || len < 16 {
+        return None;
+    }
+    // Signatur, Strukturversion, FileVersionMS, FileVersionLS
+    let [sig, _, ms, ls] = unsafe { p.cast::<[u32; 4]>().read_unaligned() };
+    (sig == 0xFEEF_04BD).then_some([(ms >> 16) as u16, ms as u16, (ls >> 16) as u16, ls as u16])
+}
+
+#[cfg(not(windows))]
+fn file_version(_: &Path) -> Option<[u16; 4]> {
+    None
 }
 
 fn steam_root() -> Option<PathBuf> {
@@ -100,6 +159,18 @@ pub fn link_mods(
     Ok(out)
 }
 
+/// Entfernt die Verknüpfungen auf einen Mod-Ordner aus `DayZ\!Workshop`. Der
+/// Ordner selbst bleibt unberührt.
+pub fn unlink_mod(dayz_dir: &Path, folder: &Path) {
+    let Ok(rd) = fs::read_dir(dayz_dir.join("!Workshop")) else { return };
+    let want = normalize(folder);
+    for p in rd.flatten().map(|e| e.path()) {
+        if junction::get_target(&p).is_ok_and(|t| normalize(&t) == want) && junction::delete(&p).is_ok() {
+            let _ = fs::remove_dir(&p);
+        }
+    }
+}
+
 fn normalize(p: &Path) -> PathBuf {
     let s = p.to_string_lossy().replace('/', "\\");
     let s = s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string();
@@ -155,7 +226,8 @@ pub fn build_args(a: &LaunchArgs) -> Vec<String> {
 
 /// Startet DayZ über BattlEye (DayZ_BE.exe) oder, mit `skip_battleye`,
 /// DayZ_x64.exe direkt. `as_admin` fragt Windows nach Administratorrechten.
-pub fn launch(dayz_dir: &Path, args: &[String], skip_battleye: bool, as_admin: bool) -> Result<(), String> {
+/// `exp`: DayZ Experimental, das sich bei Steam als eigenes Spiel meldet.
+pub fn launch(dayz_dir: &Path, args: &[String], skip_battleye: bool, as_admin: bool, exp: bool) -> Result<(), String> {
     let exe = dayz_dir.join(if skip_battleye { "DayZ_x64.exe" } else { "DayZ_BE.exe" });
     if !exe.is_file() {
         return Err(crate::msg("{0} fehlt", &[&exe.display()]));
@@ -163,8 +235,13 @@ pub fn launch(dayz_dir: &Path, args: &[String], skip_battleye: bool, as_admin: b
     if as_admin {
         return run_elevated(&exe, args, dayz_dir);
     }
-    Command::new(&exe)
-        .args(args)
+    let mut cmd = Command::new(&exe);
+    if exp {
+        // Der Launcher ist als DayZ angemeldet und würde das sonst vererben.
+        let id = crate::steam::EXP_APP_ID.to_string();
+        cmd.env("SteamAppId", &id).env("SteamGameId", &id).env("SteamOverlayGameId", &id);
+    }
+    cmd.args(args)
         .current_dir(dayz_dir)
         .spawn()
         .map(|_| ())
@@ -257,6 +334,44 @@ mod tests {
     }
 
     #[test]
+    fn finds_experimental_by_manifest() {
+        let apps = std::env::temp_dir().join(format!("dzl-exp-{}", std::process::id()));
+        let game = apps.join("common").join("DayZ Exp");
+        fs::create_dir_all(&game).unwrap();
+        assert_eq!(exp_dir_in(&apps), None);
+        fs::write(apps.join("appmanifest_1024020.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"1024020\"\n\t\"installdir\"\t\t\"DayZ Exp\"\n}\n").unwrap();
+        // Manifest da, Spiel (noch) nicht
+        assert_eq!(exp_dir_in(&apps), None);
+        fs::write(game.join("DayZ_x64.exe"), b"").unwrap();
+        assert_eq!(exp_dir_in(&apps), Some(game));
+        let _ = fs::remove_dir_all(&apps);
+    }
+
+    #[test]
+    fn reads_library_paths() {
+        let vdf = "\t\"0\"\n\t{\n\t\t\"path\"\t\t\"E:\\\\SteamLibrary\"\n\t\t\"label\"\t\t\"\"\n";
+        assert_eq!(vdf_value(vdf, "path").collect::<Vec<_>>(), [r"E:\SteamLibrary"]);
+    }
+
+    #[test]
+    fn unlink_keeps_files() {
+        let root = std::env::temp_dir().join(format!("dzl-unlink-{}", std::process::id()));
+        let (game, a, b) = (root.join("DayZ"), root.join("content").join("1"), root.join("content").join("2"));
+        for d in [&a, &b] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("x.pbo"), b"x").unwrap();
+        }
+        let mods = [ModRef { workshop_id: 1, name: "Eins".into() }, ModRef { workshop_id: 2, name: "Zwei".into() }];
+        let folders = HashMap::from([(1, a.clone()), (2, b.clone())]);
+        let links = link_mods(&game, &mods, &folders).unwrap();
+        unlink_mod(&game, &a);
+        assert!(!links[0].exists() && links[1].join("x.pbo").exists());
+        assert!(a.join("x.pbo").exists() && b.join("x.pbo").exists());
+        let _ = junction::delete(&links[1]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn link_names() {
         let m = ModRef { workshop_id: 5, name: "Mod: A/B?".into() };
         assert_eq!(link_name(&m), "@Mod_ A_B_");
@@ -270,6 +385,15 @@ mod live {
     use super::*;
 
     /// Gegen die echte Installation: cargo test dayz::live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn reads_installed_version() {
+        let dir = find_dayz_dir().expect("DayZ nicht gefunden");
+        let v = game_version(&dir).expect("Version");
+        println!("{} {v}, Experimental: {:?}", dir.display(), find_exp_dir());
+        assert!(crate::a2s::parse_version(&v) > 100_000_000);
+    }
+
     #[test]
     #[ignore]
     fn reuses_existing_links() {

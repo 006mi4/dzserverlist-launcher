@@ -1,6 +1,6 @@
 [package]
 name = "dzlauncher"
-version = "0.8.2"
+version = "0.9.0"
 license = "MIT"
 description = "DZServerList Launcher for DayZ"
 edition = "2021"
@@ -28,6 +28,7 @@ junction = "2.1.0"
 winreg = "0.55"
 tauri-plugin-updater = "2"
 keyring = { version = "3", features = ["windows-native"] }
+tauri-winrt-notification = "0.9.0"
 
 [profile.release]
 codegen-units = 1

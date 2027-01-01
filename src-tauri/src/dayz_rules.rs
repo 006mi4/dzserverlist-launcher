@@ -21,6 +21,10 @@ pub struct Keywords {
     pub shard: Option<String>,
     pub private_hive: Option<bool>,
     pub external: bool,
+    /// Lädt Mods. "external" heißt nur: kein offizieller Server. Geprüft am
+    /// 01.01.2027 an 888 Servern: "mod" stimmte immer mit der Modliste überein.
+    #[serde(default)]
+    pub modded: bool,
 }
 
 pub fn parse_keywords(raw: &str) -> Keywords {
@@ -34,6 +38,8 @@ pub fn parse_keywords(raw: &str) -> Keywords {
             k.first_person = true;
         } else if lower == "external" {
             k.external = true;
+        } else if lower == "mod" {
+            k.modded = true;
         } else if let Some(n) = lower.strip_prefix("lqs").and_then(|s| s.parse().ok()) {
             k.queue = Some(n);
         } else if let Some(v) = lower.strip_prefix("entm") {
@@ -195,9 +201,10 @@ mod tests {
     #[test]
     fn keywords() {
         let k = parse_keywords(
-            "battleye,external,lqs3,etm4.000000,entm6.000000,no3rd,privHive,shard015,15:47",
+            "battleye,external,lqs3,etm4.000000,entm6.000000,no3rd,privHive,shard015,mod,15:47",
         );
-        assert!(k.battleye && k.first_person && k.external);
+        assert!(k.battleye && k.first_person && k.external && k.modded);
+        assert!(!parse_keywords("battleye,external,lqs0").modded);
         assert_eq!(k.queue, Some(3));
         assert_eq!(k.time_accel, Some(4.0));
         assert_eq!(k.night_accel, Some(6.0));

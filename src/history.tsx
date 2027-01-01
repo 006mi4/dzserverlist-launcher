@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useState } from "react";
 import { type Data, type Game, type Listed, type Server } from "./api";
 import { isStarting } from "./game";
+import type { OpenMenu } from "./menu";
 import { t } from "./i18n";
 import { ago, dateTime, PlaytimeCtx, shortTime, TimeTiles, useLive } from "./playtime";
 import { ServerRow, VirtualRows } from "./row";
@@ -22,8 +23,10 @@ function stub(e: Entry): Server {
     maxPlayers: 0,
     bots: null,
     ping: 0,
+    queryPing: null,
     password: false,
     version: 0,
+    exp: false,
     kw: {
       gameTime: null,
       queue: null,
@@ -34,6 +37,7 @@ function stub(e: Entry): Server {
       shard: null,
       privateHive: null,
       external: false,
+      modded: false,
     },
   };
 }
@@ -48,6 +52,9 @@ export function HistoryPage(p: {
   onSelect: (k: string | null) => void;
   onFav: (k: string) => void;
   onPlay: (s: Server, pw: string | null) => void;
+  /** Server mit gemerktem Passwort */
+  saved: Set<string>;
+  onMenu: OpenMenu;
   game: Game | null;
   ensure: (k: string) => Promise<void>;
 }) {
@@ -128,7 +135,8 @@ export function HistoryPage(p: {
               selected={!!s && p.selected === e.key}
               onSelect={() => s && p.onSelect(e.key)}
               onFav={() => p.onFav(e.key)}
-              onPlay={() => (row.password ? p.onSelect(e.key) : p.onPlay(row, null))}
+              onPlay={() => (row.password && !p.saved.has(e.key) ? p.onSelect(e.key) : p.onPlay(row, null))}
+              onMenu={(ev) => p.onMenu(ev, row)}
               here={p.game?.server?.key === e.key ? p.game : null}
               busy={isStarting(p.game)}
               extra={

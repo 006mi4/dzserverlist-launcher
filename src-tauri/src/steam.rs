@@ -28,6 +28,8 @@ use tokio::sync::oneshot;
 use crate::dayz_rules::{parse_keywords, pretty_map, Keywords};
 
 pub const DAYZ_APP_ID: u32 = 221100;
+/// DayZ Experimental: eigenes Spiel mit eigener Serverliste, Mods aus demselben Workshop
+pub const EXP_APP_ID: u32 = 1024020;
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,8 +49,16 @@ pub struct ServerDto {
     #[serde(default)]
     pub bots: Option<i32>,
     pub ping: u32,
+    /// Antwortzeit der Serverabfrage, wenn `ping` stattdessen die längere
+    /// Laufzeit bis zur IP zeigt (icmp.rs)
+    #[serde(default)]
+    pub query_ping: Option<u32>,
     pub password: bool,
+    /// 130164484 für 1.30.164484, 0 = unbekannt
     pub version: i32,
+    /// Server für DayZ Experimental
+    #[serde(default)]
+    pub exp: bool,
     pub kw: Keywords,
 }
 
@@ -67,8 +77,10 @@ impl ServerDto {
             max_players: it.max_players.max(0),
             bots: Some(it.bot_players.max(0)),
             ping: it.ping.as_millis().min(9999) as u32,
+            query_ping: None,
             password: it.have_password,
             version: it.server_version,
+            exp: it.appid == EXP_APP_ID,
             kw: parse_keywords(&it.tags),
         }
     }
@@ -99,20 +111,48 @@ pub struct ModState {
     pub folder: Option<String>,
 }
 
+/// Angaben aus dem Workshop zu einem Mod
+#[derive(Debug, Clone)]
+pub struct ModMeta {
+    pub title: String,
+    /// Bytes laut Workshop. Steam gibt hier nur 32 Bit her, ab 2 GB ist der Wert
+    /// unbrauchbar; was noch zu laden ist, fragt mods::workshop_sizes ab.
+    pub size: u64,
+    /// Vorschaubild, verkleinert
+    pub preview: Option<String>,
+}
+
+/// Adresse des Vorschaubilds, von Steam auf 128 px verkleinert. Nur die beiden
+/// Bildserver von Steam, die auch in der CSP (tauri.conf.json) stehen.
+fn preview_thumb(url: &str) -> Option<String> {
+    const HOSTS: [&str; 2] = ["https://images.steamusercontent.com/", "https://steamuserimages-a.akamaihd.net/"];
+    if !HOSTS.iter().any(|h| url.starts_with(h)) {
+        return None;
+    }
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    Some(format!("{base}?imw=128&imh=128&ima=fit&impolicy=Letterbox&letterbox=false"))
+}
+
 pub type Rules = Vec<(Vec<u8>, Vec<u8>)>;
 
 pub enum Cmd {
     Status(oneshot::Sender<SteamStatus>),
     /// Startet die komplette Internet-Serverliste. Ergebnisse kommen über
-    /// `on_batch`; `on_done` meldet das Ende.
-    RefreshList,
+    /// `on_batch`; `on_done` meldet das Ende. true: auch DayZ Experimental.
+    RefreshList(bool),
     /// Fragt einen einzelnen Server neu ab (für Details und Favoriten).
     Ping(SocketAddrV4, oneshot::Sender<Option<ServerDto>>),
     Rules(SocketAddrV4, oneshot::Sender<Result<Rules, String>>),
-    ModTitles(Vec<u64>, oneshot::Sender<HashMap<u64, (String, u64)>>),
+    ModMeta(Vec<u64>, oneshot::Sender<HashMap<u64, ModMeta>>),
     ModStates(Vec<u64>, oneshot::Sender<Vec<ModState>>),
     /// Abonnieren (falls nötig) und Download mit hoher Priorität anstoßen.
     Ensure(Vec<u64>),
+    /// Download anstoßen, auch wenn Steam den Mod für vollständig hält
+    Download(u64),
+    /// Abonnieren und laden, auch wenn der Mod noch als abonniert gilt
+    Subscribe(u64),
+    /// Abbestellen; zurück kommen die, bei denen es geklappt hat
+    Unsubscribe(Vec<u64>, oneshot::Sender<Vec<u64>>),
     /// Alle abonnierten Workshop-Items des Kontos (für DayZ)
     Subscribed(oneshot::Sender<Vec<u64>>),
     /// Steam-Freunde mit Status und, falls sie auf einem Server sind, dessen Adresse
@@ -260,8 +300,15 @@ pub fn spawn(sink: ListSink) -> SteamHandle {
 /// Ohne Filter waren davon nur 65 echt, der Rest gefälschte Einträge. Mit
 /// `hasplayers` zählt Steam die Spieler selbst (angemeldete Konten), dort kamen
 /// 3 191 echte und 6 gefälschte. Deshalb zuerst diese Liste, danach die
-/// ungefilterte, die auch leere Server findet.
-const LIST_STAGES: [&[(&str, &str)]; 2] = [&[("hasplayers", "1")], &[]];
+/// ungefilterte, die auch leere Server findet. Die Experimental-Liste ist kurz
+/// (46 Server) und läuft ganz vorn, aber nur, wenn DayZ Experimental
+/// installiert ist. Hinten käme sie erst nach über zwei Minuten.
+const LIST_STAGES: [(u32, &[(&str, &str)]); 3] =
+    [(EXP_APP_ID, &[]), (DAYZ_APP_ID, &[("hasplayers", "1")]), (DAYZ_APP_ID, &[])];
+
+fn first_stage(with_exp: bool) -> usize {
+    usize::from(!with_exp)
+}
 
 struct ListState {
     /// Index in LIST_STAGES
@@ -340,7 +387,8 @@ fn run(rx: Receiver<Cmd>, sink: ListSink) {
 /// Startet die Abfrage `stage` aus LIST_STAGES. `count` zählt über alle Stufen
 /// weiter. None, wenn es die Stufe nicht gibt oder Steam ablehnt.
 fn request_list(c: &Client, stage: usize, count: usize) -> Option<ListState> {
-    let filters: HashMap<&str, &str> = LIST_STAGES.get(stage)?.iter().copied().collect();
+    let (app, filters) = LIST_STAGES.get(stage)?;
+    let filters: HashMap<&str, &str> = filters.iter().copied().collect();
     let buf = Rc::new(RefCell::new(Vec::new()));
     let count = Rc::new(RefCell::new(count));
     let done = Rc::new(RefCell::new(false));
@@ -360,7 +408,7 @@ fn request_list(c: &Client, stage: usize, count: usize) -> Option<ListState> {
     );
     let req = c
         .matchmaking_servers()
-        .internet_server_list(steamworks::AppId(DAYZ_APP_ID), &filters, callbacks)
+        .internet_server_list(steamworks::AppId(*app), &filters, callbacks)
         .ok()?;
     Some(ListState { stage, req: Some(req), buf, count, done, last_flush: Instant::now() })
 }
@@ -394,7 +442,7 @@ fn handle(
             let _ = reply.send(status);
         }
 
-        Cmd::RefreshList => {
+        Cmd::RefreshList(with_exp) => {
             crate::perf("refresh requested");
             let Some(c) = client else {
                 (sink.on_done)(0);
@@ -408,7 +456,7 @@ fn handle(
                     }
                 }
             }
-            *list = request_list(c, 0, 0);
+            *list = request_list(c, first_stage(with_exp), 0);
             if list.is_none() {
                 (sink.on_done)(0);
             }
@@ -468,7 +516,7 @@ fn handle(
             );
         }
 
-        Cmd::ModTitles(ids, reply) => {
+        Cmd::ModMeta(ids, reply) => {
             let Some(c) = client else {
                 let _ = reply.send(HashMap::new());
                 return;
@@ -486,7 +534,12 @@ fn handle(
                     if let Ok(res) = res {
                         for i in 0..res.returned_results() {
                             if let Some(r) = res.get(i) {
-                                out.insert(r.published_file_id.0, (r.title, r.file_size as u64));
+                                let meta = ModMeta {
+                                    title: r.title,
+                                    size: r.file_size as u64,
+                                    preview: res.preview_url(i).and_then(|u| preview_thumb(&u)),
+                                };
+                                out.insert(r.published_file_id.0, meta);
                             }
                         }
                     }
@@ -583,6 +636,47 @@ fn handle(
                 }
             }
         }
+
+        Cmd::Download(id) => {
+            if let Some(c) = client {
+                c.ugc().download_item(PublishedFileId(id), true);
+            }
+        }
+
+        // In einer Rückmeldung nie eine neue Abfrage mit Rückmeldung starten:
+        // steamworks hält dabei eine Sperre und bliebe für immer stehen.
+        // Deshalb sind Abbestellen und Abonnieren zwei Befehle.
+        Cmd::Subscribe(id) => {
+            let Some(c) = client else { return };
+            let (f, c2) = (PublishedFileId(id), c.clone());
+            c.ugc().subscribe_item(f, move |_res| {
+                let _ = c2.ugc().download_item(f, true);
+            });
+        }
+
+        Cmd::Unsubscribe(ids, reply) => {
+            let Some(c) = client.filter(|_| !ids.is_empty()) else {
+                let _ = reply.send(Vec::new());
+                return;
+            };
+            let gone = Arc::new(Mutex::new((ids.len(), Vec::new(), Some(reply))));
+            for id in ids {
+                let gone = gone.clone();
+                c.ugc().unsubscribe_item(PublishedFileId(id), move |res| {
+                    let Ok(mut g) = gone.lock() else { return };
+                    g.0 -= 1;
+                    if res.is_ok() {
+                        g.1.push(id);
+                    }
+                    if g.0 == 0 {
+                        let done = std::mem::take(&mut g.1);
+                        if let Some(r) = g.2.take() {
+                            let _ = r.send(done);
+                        }
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -628,6 +722,23 @@ pub fn parse_key(key: &str) -> Option<SocketAddrV4> {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_only_from_steam_and_small() {
+        let want = "https://images.steamusercontent.com/ugc/1/AB/?imw=128&imh=128&ima=fit&impolicy=Letterbox&letterbox=false";
+        assert_eq!(preview_thumb("https://images.steamusercontent.com/ugc/1/AB/").as_deref(), Some(want));
+        // Schon vorhandene Parameter werden ersetzt, nicht doppelt angehängt.
+        assert_eq!(preview_thumb("https://images.steamusercontent.com/ugc/1/AB/?imw=5000").as_deref(), Some(want));
+        assert!(preview_thumb("https://steamuserimages-a.akamaihd.net/ugc/1/AB/").is_some());
+        assert_eq!(preview_thumb(""), None);
+        assert_eq!(preview_thumb("http://images.steamusercontent.com/ugc/1/AB/"), None);
+        assert_eq!(preview_thumb("https://images.steamusercontent.com.example.org/a"), None);
+    }
+}
+
+#[cfg(test)]
 mod live {
     use super::*;
 
@@ -668,7 +779,7 @@ mod live {
                 println!("mod {} {}", m.workshop_id, m.name);
             }
 
-            h.send(Cmd::RefreshList).unwrap();
+            h.send(Cmd::RefreshList(false)).unwrap();
         });
         let start = Instant::now();
         let mut got = 0;
@@ -687,5 +798,23 @@ mod live {
             std::thread::sleep(Duration::from_millis(200));
         }
         println!("batched: {got}");
+    }
+
+    /// Steam gibt die Serverliste von DayZ Experimental heraus, obwohl der
+    /// Launcher als DayZ angemeldet ist.
+    /// cargo test live_exp -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_exp_list() {
+        let c = Client::init_app(DAYZ_APP_ID).expect("Steam");
+        let st = request_list(&c, first_stage(true), 0).expect("Abfrage");
+        let t = Instant::now();
+        while !*st.done.borrow() && t.elapsed() < Duration::from_secs(25) {
+            c.run_callbacks();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let list = st.buf.borrow();
+        println!("{} servers after {:?}", list.len(), t.elapsed());
+        assert!(!list.is_empty() && list.iter().all(|s| s.exp && s.version > 100_000_000));
     }
 }

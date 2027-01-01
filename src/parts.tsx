@@ -1,6 +1,7 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useState } from "react";
 import type { Listed, Server } from "./api";
 import { fmt, initials } from "./api";
+import { t } from "./i18n";
 import { NO_TRUST, type Trust } from "./plausible";
 
 /** Bewertung der Spielerzahlen (plausible.ts) für Zeilen und Details */
@@ -43,10 +44,13 @@ export function Players({ s }: { s: Server }) {
   );
 }
 
-export function Ping({ ms }: { ms: number }) {
+export function Ping({ ms, query }: { ms: number; query?: number | null }) {
   const tone = ms <= 0 ? "" : ms < 70 ? "g" : ms < 140 ? "y" : "r";
   return (
-    <div className={`ping ${tone}`}>
+    <div
+      className={`ping ${tone}`}
+      title={query ? t("Weg bis zum Server. Die Serverabfrage antwortet schon nach {n} ms, aber aus einem Zwischenspeicher.", { n: query }) : undefined}
+    >
       {ms > 0 ? ms : "?"}
       <small>ms</small>
     </div>
@@ -77,6 +81,20 @@ export function Thumb({ s, listed }: { s: Server; listed?: Listed }) {
         {s.map || initials(s.name)}
       </span>
     </div>
+  );
+}
+
+/** Vorschaubild eines Mods; ohne Bild oder offline die Anfangsbuchstaben. */
+export function ModThumb({ src, name }: { src: string | null; name: string }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  return (
+    <span className="modthumb">
+      {src && src !== failed ? (
+        <img src={src} alt="" loading="lazy" onError={() => setFailed(src)} />
+      ) : (
+        initials(name)
+      )}
+    </span>
   );
 }
 
